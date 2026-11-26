@@ -1,0 +1,27 @@
+# @package _global_
+# GRACE on TIPSv2-L14 with eligibility traces, evaluated on Ego4D + SAM 3 masks.
+defaults:
+  - /_base_image_
+  - /model@model: grace
+  - /dataset@dataset: ego4d_sam3
+  - override /backbone@backbone: tipsv2
+  - _self_
+
+model:
+  with_traces: true
+  is_traces_at_patch_level: true
+  alpha_traces: 0.5
+  gamma_traces: 0.8
+  decay_traces: linear
+  size_sliding_window_past_embeddings: 5
+  fill_past_embeddings_every: 2
+
+# Each dataset item is a full variable-length clip [T, 3, H, W]
+batch_size: 1
+num_workers: 4
+
+hydra:
+  searchpath:
+    - file://configs/
+    - file://configs/experiments
+    - file://configs/components

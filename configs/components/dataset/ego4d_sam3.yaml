@@ -1,0 +1,9 @@
+_target_: data.ego4d_sam3.EGO4DSAMDataset
+
+# Ego4D clips + SAM 3 ground-truth masks
+root: ${data_root}/ego4d
+# Patch grid of the backbone (448px / 14px patches for TIPSv2-L14)
+grid: 32
+patch_size: 14
+# GRACE concept vocabulary used to generate SAM 3 masks ("standard" or "full")
+grace_vocabulary_type: standard
