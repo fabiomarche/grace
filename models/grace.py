@@ -81,8 +81,6 @@ class Grace(InterpretableCLIP):
         gamma_traces: float | None = None,
         decay_traces: Literal["linear", "quadratic", "cosine_similarity"] = "linear",
         size_sliding_window_past_embeddings: int | None = None,
-        # we might want to push the embeddings to the sliding window every x frame (this is due to the fact that consecutive 
-        # frames might be too similar and thus the cosine similarity would be too high! --> we're conserving the traces too much)
         fill_past_embeddings_every: int | None = None,
         **kwargs,
     ) -> None:
@@ -133,6 +131,31 @@ class Grace(InterpretableCLIP):
         soft_gating : bool, optional
             Whether to gate low-activation concepts with a smooth sigmoid-based penalty
             instead of hard-masking them to -inf, by default True
+        with_traces: bool
+            Whether you want to augment grace with eligibility traces to mantain the state
+            over the temporal axis
+        is_traces_at_patch_level: bool, optional
+            It separates two distinct behaviours of the traces. If True there will be traces
+            for each patch [B,P,num_concepts], if not there will be only one pair of traces [B, num_concepts]
+        alpha_traces: float, optional
+            It is the hyperparameter to regulate how strong we want the traces to influence 
+            the weights
+        gamma_traces: float, optional
+            It is the hyperparameter to regulate the decay of the traces
+        decay_traces: Literal
+            There are three possible behaviours for the decaying of the traces: linear (gamma
+            is used as it is), quadratic (gamma^2) and cosine_simlarity. This last one is expected
+            to work better if the patch_level flag is active, because the idea is to decay the traces
+            based on the similarity of the two patches
+        size_sliding_window_past_embeddings: int, optional
+            If the decaying method is "cosine_simlarity", we want to compare the current patches
+            with the past ones. This parameter regulates how far we look back for the embeddings
+        fill_past_embeddings_every: int, optional
+            This is extremely related to the previous parameter. If we're using the "cosine_similarity"
+            technique, this parameter might impact its results because two consecutive frames are, with
+            a high probability, very similar, leading to a high similarity and thus to a very small
+            decay of the traces. This hyperparameter regulates how frequent we push the embeddings into
+            the sliding window
         """
 
         super().__init__(features_size, text_concepts, concepts_embds)
@@ -213,21 +236,46 @@ class Grace(InterpretableCLIP):
         self.concepts_proj = self._build_reconstruction_projection(self.proj_type, self.features_size)
 
         if self.with_traces:
-            self.reset_due_to_a_new_video()
+            self.reset_temporal_state()
 
-    def reset_due_to_a_new_video(self) -> torch.Tensor:
-        """Reset temporal state when starting a new video clip"""
+    def reset_temporal_state(self) -> None:
+        """Reset temporal state"""
         self.counter_frames = 0
         self.past_embeddings = None
         self.traces = None
 
     def _aggregate_granularity(self, x: torch.Tensor) -> torch.Tensor:
-        """Keep patch-level granularity [P (=num_patches), D] or collapse spatial patches to global [1, D]."""
-        return x if self.is_traces_at_patch_level else x.mean(dim=0, keepdim=True)
+        """Select the spatial granularity for eligibility traces.
 
-    def _get_traces(self, weights: torch.Tensor, current_embedding: torch.Tensor | None = None, avg_past_embeddings: torch.Tensor | None = None):
-       # Both embeddings have shape [N, dim_feature_size]
-        # weights and self.traces have shape [P, num_concepts], where P = num_patches if at patch level else P = 1
+        Given an input tensor `x` of shape `[B, P, D]` (where `B` is the video batch size,
+        `P = num_patches` is the number of spatial tokens per frame, and `D` is either
+        `num_concepts` or `features_size`):
+        - If `is_traces_at_patch_level=True`: keeps all `P` patches intact, returning `[B, P, D]`.
+        - If `is_traces_at_patch_level=False`: averages across the patch dimension (`dim=1`),
+          collapsing the spatial grid into a single global scene descriptor of shape `[B, 1, D]`.
+        """
+        return x if self.is_traces_at_patch_level else x.mean(dim=1, keepdim=True)
+
+    def _get_traces(self, weights: torch.Tensor, current_embedding: torch.Tensor | None = None, avg_past_embeddings: torch.Tensor | None = None) -> torch.Tensor:
+        """Compute updated eligibility traces: `e_t = w_t + decay_factor * e_{t-1}`.
+
+        Parameters
+        ----------
+        weights : torch.Tensor
+            Concept weights at the current frame, shape `[B, P, num_concepts]`, where `B` is the
+            batch size and `P (= num_patches)` if patch-level else `P = 1` (global-level).
+        current_embedding : torch.Tensor | None
+            Visual embedding at the current frame, shape `[B, P, features_size]`. Required when
+            `decay_traces == "cosine_similarity"`.
+        avg_past_embeddings : torch.Tensor | None
+            Temporal mean of the sliding window of past visual embeddings, shape `[B, P, features_size]`.
+            Required when `decay_traces == "cosine_similarity"`.
+
+        Returns
+        -------
+        torch.Tensor
+            Updated eligibility traces of shape `[B, P, num_concepts]`.
+        """
         if self.decay_traces == "linear":
             decay_factor = self.gamma_traces
         elif self.decay_traces == "quadratic":
@@ -235,20 +283,29 @@ class Grace(InterpretableCLIP):
         else:
             if current_embedding is None or avg_past_embeddings is None:
                 raise ValueError("The decay of the traces is based on cosine similarity, both embeddings passed as parameter must be not None!")
-            # Clamped to [0, 1] to prevent negative decay factors on abrupt scene changes;
-            # unsqueezed to [P, 1] to make the multiplication with self.traces [P, num_concepts] broadcastable
-            decay_factor = torch.clamp(nn.CosineSimilarity(dim=-1,eps=1e-6)(current_embedding, avg_past_embeddings), min=0.0).unsqueeze(-1)
+            # Cosine similarity is computed along `features_size` (`dim=-1`), producing shape `[B, P]`.
+            # We clamp it to [0, 1] to prevent negative decay factors on abrupt scene changes, scale by
+            # `gamma_traces`, and unsqueeze to `[B, P, 1]` so it broadcasts across `num_concepts`.
+            decay_factor = self.gamma_traces * torch.clamp(nn.CosineSimilarity(dim=-1, eps=1e-6)(current_embedding, avg_past_embeddings), min=0.0).unsqueeze(-1)
 
-        # we must unsqueeze the decay factor to make the multiplication broadcastable
         return weights + decay_factor * self.traces
-
+    
     def _push_to_tensor(self, tensor_to_be_pushed: torch.Tensor, embedding_to_be_pushed: torch.Tensor) -> torch.Tensor:
-        # Both tensors have shape [P, num_frames, dim_feature_size], where P = num_patches if at patch level else P = 1
-        if tensor_to_be_pushed.shape[1] >= self.size_sliding_window_past_embeddings:
-            tensor_to_be_pushed = tensor_to_be_pushed[:, 1:, :]
+        """Append a new frame embedding to the sliding window buffer along the temporal window axis (`dim=2`).
 
-        return torch.cat((tensor_to_be_pushed, embedding_to_be_pushed), dim=1)
+        Both `tensor_to_be_pushed` (`[B, P, W, features_size]`) and `embedding_to_be_pushed`
+        (`[B, P, 1, features_size]`) use:
+        - `B`: batch size (number of clips)
+        - `P`: `num_patches` if patch-level else `1` (global-level)
+        - `W`: current number of frames stored in the sliding window (`<= size_sliding_window_past_embeddings`)
+        """
+        if tensor_to_be_pushed.shape[2] >= self.size_sliding_window_past_embeddings:
+            # With this line we are basically removing the oldest embedding
+            tensor_to_be_pushed = tensor_to_be_pushed[:, :, 1:, :]
 
+        return torch.cat((tensor_to_be_pushed, embedding_to_be_pushed), dim=2)
+
+    
     def _build_highlighter(self, act_func: ScoringActFunc) -> nn.Module:
         """Build the highlighter module.
 
@@ -354,6 +411,27 @@ class Grace(InterpretableCLIP):
         # Reconstruct the original features as a weighted sum of (normalized) concepts
         return rec_weights, rec_weights @ F.normalize(concepts, dim=-1)
 
+    def _reconstruct_from_features(self, visual_features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute instantaneous concept weights and reconstructed features from visual embeddings.
+
+        Works seamlessly on any leading dimensions (e.g. `[L, features_size]` for images or
+        `[B, P, features_size]` for a video frame slice).
+        """
+        if self.center_before_activations:
+            centered_visual_features = F.normalize(visual_features, p=2, dim=-1) - F.normalize(self.mean_visual_embds, p=2, dim=-1)
+            activations = F.normalize(centered_visual_features, dim=-1) @ F.normalize(self.concepts.weight.detach(), dim=-1).T
+        else:
+            activations = F.normalize(visual_features, dim=-1) @ F.normalize(self.concepts.weight.detach(), dim=-1).T
+
+        # Highlight (rescale) concept activations with a per-sample saliency score
+        scores = self.visual_highlighter_proj(visual_features)
+        highlighted_activations = activations * scores
+
+        # Reconstruct visual features from the highlighted activations
+        rec_weights, rec_visual_features = self._reconstruct(highlighted_activations)
+
+        return rec_weights, rec_visual_features
+
     def encode_image(self, visual_features: torch.Tensor, return_weights: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Encode visual features through the concepts bottleneck.
 
@@ -376,85 +454,170 @@ class Grace(InterpretableCLIP):
             is True, a tuple of (reconstructed visual features, reconstruction weights of shape
             (B, num_concepts)).
         """
-        # Cosine similarity between visual features and (frozen) concept embeddings
-        if self.center_before_activations:
-            centered_visual_features = F.normalize(visual_features, p=2, dim=-1) - F.normalize(self.mean_visual_embds, p=2, dim=-1)
-            activations = F.normalize(centered_visual_features, dim=-1) @ F.normalize(self.concepts.weight.detach(), dim=-1).T  # B x Z
-        else:
-            activations = F.normalize(visual_features, dim=-1) @ F.normalize(self.concepts.weight.detach(), dim=-1).T  # B x Z
-
-        # Highlight (rescale) concept activations with a per-sample saliency score
-        scores = self.visual_highlighter_proj(visual_features)
-        highlighted_activations = activations * scores
-
-        # Reconstruct visual features from the highlighted activations
-        rec_weights, rec_visual_features = self._reconstruct(highlighted_activations)
-
-        if self.with_traces and self.training == False:
-            
-            if self.traces is None:
-                # To understand this step it's important to have a full view on the pipeline.
-                # Suppose for a moment to use TIPSv2 as the backbone. When it encodes the image it produces 
-                # the following shape for the embedding: [Batch size, grid, grid, dim feature size], where grid corresponds 
-                # to one dimension of the patch, i.e. if TIPS produces 14x14 patches, its encoding will be [B, 14, 14, dim feature size].
-                # Then, since grace is backbone agnostic, its encode_image metehod requires the visual_features to be in shape [L, dim feature size].
-                # Therefore the output of TIPS gets flattened out, becoming [B x grid x grid, dim feature size].
-                # Transforming the embedding into concept weights they become [B x grid x grid, num_concepts].
-                #
-                # Suppose now to use another backbone whose output is a global embedding, thus for every image there is one embedding only.
-                # The output of the encode_image method of the respective backbone will be of shape [B, dim feature size], which already
-                # fits the prototype of this current method.
-                #
-                # It is important to remember though that since we are iterating over single images, the batch size is equal to one!
-                # Therefore we are manipulating both cases directly using the shapes we are getting, remembering the fact that for 
-                # TIPS the first dimension of the tensor corresponds to the number of patches (because B (=1) x grid x grid = num_patches),
-                # whereas for global embedding backbones the first dimension will always be 1 as if ther eis one and huge patche covering the whole
-                # image.
-
-                # In short: B = num_patches if backbone = TIPS else 1.
-                # Depending on `is_traces_at_patch_level`, N = B (patch-level) or N = 1 (global-level).
-                self.traces = torch.zeros_like(self._aggregate_granularity(rec_weights))  # [N, num_concepts]
-                if self.decay_traces == "cosine_similarity":
-                    # [N, 1, dim_feature_size], where the middle dimension corresponds to the number of frames
-                    self.past_embeddings = self._aggregate_granularity(visual_features).unsqueeze(1)
-
-            self.counter_frames += 1
-
-            # w_t^{new} = w_t + alpha * traces_{t-1} 
-            # rec_weights always stays [B, num_concepts] (broadcasting automatically if self.traces is [1, num_concepts])
-            rec_weights = rec_weights + self.alpha_traces * self.traces
-
-            # the eligibility traces might let weights exceed the range [0,1], thus we normalize them
-            # keep_dim=True to make the division broadcastable. Without keepdim the sum would have collapsed the -1 dim, leading to a tensor of shape [B],
-            # with keepdim=True, instead it always performs the sum as usual but it mantains the dimension of the input, hence the shape will be [B,1],
-            # making the division with rec_weights (of shape [B,num_concepts]) broadcastable
-            rec_weights = rec_weights / rec_weights.sum(dim=-1, keepdim=True)
-
-            if self.decay_traces == "cosine_similarity":
-                current_embedding = self._aggregate_granularity(visual_features)  # [N, dim_feature_size]
-                
-                if self.counter_frames > 1 and self.counter_frames % self.fill_past_embeddings_every == 0:
-                    self.past_embeddings = self._push_to_tensor(
-                        tensor_to_be_pushed=self.past_embeddings,
-                        embedding_to_be_pushed=current_embedding.unsqueeze(1),  # [N, 1, dim_feature_size]
-                    )
-
-                avg_past_embeddings = self.past_embeddings.mean(dim=1)  # [N, dim_feature_size]
-                
-            else:
-                current_embedding=None
-                avg_past_embeddings=None
-
-            self.traces = self._get_traces(
-                weights=self._aggregate_granularity(rec_weights),  # [N, num_concepts]
-                current_embedding=current_embedding,
-                avg_past_embeddings=avg_past_embeddings,
-            )
+        rec_weights, rec_visual_features = self._reconstruct_from_features(visual_features=visual_features)
 
         if return_weights:
             return rec_visual_features, rec_weights
 
         return rec_visual_features
+
+    def encode_video(
+        self,
+        visual_features: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
+        return_weights: bool = False,
+        return_features: bool = True,
+        on_step=None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+        """
+        Encode a batch of video visual features frame-by-frame with optional eligibility traces.
+
+        Parameters
+        ----------
+        visual_features : torch.Tensor
+            Patch-level visual embeddings for a batch of video clips, with shape
+            `[B, T, P, D]` (`batch_size`, `num_frames`, `num_patches`, `features_size`).
+        valid_mask : torch.Tensor, optional
+            Boolean mask of shape `[B, T]` indicating which frames are real (`True`) and which
+            ones are right-padded (`False`) due to variable clip lengths inside the batch.
+            If `None`, all frames are treated as valid.
+        return_weights : bool, optional
+            If `True`, allocates and returns the full `[B, T, P, num_concepts]` concept weight
+            tensor. Keep `False` during large-scale evaluation to avoid heavy VRAM/PCIe overhead.
+        return_features : bool, optional
+            If `True`, allocates and returns the full `[B, T, P, D]` reconstructed patch
+            embeddings tensor.
+        on_step : callable, optional
+            Optional callback `on_step(t, rec_features, rec_weights)` invoked at every timestep `t`
+            directly on GPU (e.g., to compute per-frame APs on the fly without storing full videos).
+
+        Returns
+        -------
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None
+            Depending on `return_features` and `return_weights`, returns `rec_visual_features`,
+            `rec_weights_out`, a tuple of both, or `None` when evaluation is handled via `on_step`.
+        """
+        # Always reset temporal states (`self.traces`, `self.past_embeddings`, `self.counter_frames`)
+        # before processing a new batch of independent video clips so history never leaks across batches.
+        self.reset_temporal_state()
+
+        batch_size, num_frames, num_patches, features_size = visual_features.shape
+
+        # If no mask is provided, assume every clip in the batch has full length `num_frames`
+        if valid_mask is None:
+            valid_mask = torch.full((batch_size, num_frames), fill_value=True, dtype=torch.bool, device=visual_features.device)
+
+        # Pre-allocate output buffers ONLY when explicitly requested.
+        # During evaluation with `on_step`, both flags are False so we save tens of GBs of VRAM.
+        rec_visual_features = (
+            torch.empty((batch_size, num_frames, num_patches, features_size), dtype=visual_features.dtype, device=visual_features.device)
+            if return_features
+            else None
+        )
+        rec_weights_out = (
+            torch.empty((batch_size, num_frames, num_patches, len(self.concepts.weight)), dtype=visual_features.dtype, device=visual_features.device)
+            if return_weights
+            else None
+        )
+
+        for t in range(num_frames):
+            # Cast the current frame embeddings to float32 (`[B, P, D]`) so GRACE's linear
+            # projections and trace updates run at full precision even if extracted in bfloat16.
+            feat_t = visual_features[:, t].float()  # [B, P, features_size]
+
+            # Static frame-level decomposition:
+            #   - rec_weights  : [B, P, num_concepts] (non-negative concept activations per patch)
+            #   - rec_features : [B, P, features_size] (reconstructed patch embeddings)
+            rec_weights, rec_features = self._reconstruct_from_features(feat_t)
+
+            if self.with_traces:
+                # On the first frame (t = 0), initialize the eligibility trace buffer with zeros.
+                # Note on spatial granularity `N` returned by `_aggregate_granularity`:
+                #   - If `is_traces_at_patch_level=True`  -> N = P (one trace vector per patch: [B, P, num_concepts])
+                #   - If `is_traces_at_patch_level=False` -> N = 1 (one global trace per frame: [B, 1, num_concepts])
+                if self.traces is None:
+                    self.traces = torch.zeros_like(self._aggregate_granularity(rec_weights))  # [B, N, num_concepts]
+                    if self.decay_traces == "cosine_similarity":
+                        # Sliding window buffer of past visual embeddings: [B, N, W, features_size] (initially W = 1)
+                        self.past_embeddings = self._aggregate_granularity(feat_t).unsqueeze(2)
+
+                self.counter_frames += 1
+
+                # Inject temporal memory into current concept activations and re-normalize so weights
+                # remain a valid probability distribution along the concept dimension (`sum = 1`).
+                # If N = 1 (frame-level traces), `[B, 1, num_concepts]` broadcasts across all `P` patches.
+                rec_weights = rec_weights + self.alpha_traces * self.traces
+                rec_weights = rec_weights / rec_weights.sum(dim=-1, keepdim=True)
+
+                if self.decay_traces == "cosine_similarity":
+                    current_embedding = self._aggregate_granularity(feat_t)  # [B, N, features_size]
+
+                    if self.counter_frames > 1 and self.counter_frames % self.fill_past_embeddings_every == 0:
+                        # Reshape `valid_mask[:, t]` (`[B]`) to `[B, 1, 1, 1]` so it broadcasts across
+                        # spatial granularity `N`, window length `W`, and `features_size`.
+                        mask_past_t = valid_mask[:, t].view(batch_size, 1, 1, 1)
+
+                        if self.past_embeddings.shape[2] < self.size_sliding_window_past_embeddings:
+                            # While the sliding window is still growing (`W -> W + 1`), `updated_past_embeddings`
+                            # and `self.past_embeddings` have different sizes along `dim=2` (`W + 1` vs `W`),
+                            # so `torch.where` cannot broadcast them directly.
+                            # Instead, for clips that have already ended (`valid_mask[:, t] == False`), repeat
+                            # their last valid stored embedding (`[:, :, -1:, :]`) rather than pushing
+                            # zero-padded frames, keeping the window size uniform across the batch.
+                            emb_to_push = torch.where(
+                                mask_past_t,
+                                current_embedding.unsqueeze(2),
+                                self.past_embeddings[:, :, -1:, :],
+                            )
+                            self.past_embeddings = self._push_to_tensor(
+                                tensor_to_be_pushed=self.past_embeddings,
+                                embedding_to_be_pushed=emb_to_push,
+                            )
+                        else:
+                            # Once the sliding window reaches `size_sliding_window_past_embeddings`,
+                            # both tensors share the exact shape `[B, N, W_max, features_size]`.
+                            # Apply the sliding window update only to active clips and freeze ended ones.
+                            updated_past_embeddings = self._push_to_tensor(
+                                tensor_to_be_pushed=self.past_embeddings,
+                                embedding_to_be_pushed=current_embedding.unsqueeze(2),
+                            )
+                            self.past_embeddings = torch.where(mask_past_t, updated_past_embeddings, self.past_embeddings)
+
+                    # Mean embedding across the sliding window dimension (`dim=2`) -> [B, N, features_size]
+                    avg_past_embeddings = self.past_embeddings.mean(dim=2)
+                else:
+                    current_embedding = None
+                    avg_past_embeddings = None
+
+                # Decay previous traces and accumulate the newly updated concept activations:
+                #   new_traces = decay_factor * self.traces + gamma_traces * aggregated(rec_weights)
+                new_traces = self._get_traces(
+                    weights=self._aggregate_granularity(rec_weights),
+                    current_embedding=current_embedding,
+                    avg_past_embeddings=avg_past_embeddings,
+                )
+
+                # Apply the update ONLY to clips where frame `t` is real (`valid_mask[:, t] == True`).
+                # Padded clips keep their last valid trace state untouched.
+                # Very similarly to what we do with the past_embeddings tensor
+                mask_t = valid_mask[:, t].view(batch_size, 1, 1)
+                self.traces = torch.where(mask_t, new_traces, self.traces)
+
+            if on_step is not None:
+                on_step(t, rec_features, rec_weights)
+            if return_features:
+                rec_visual_features[:, t] = rec_features
+            if return_weights:
+                rec_weights_out[:, t] = rec_weights
+
+        if return_features and return_weights:
+            return rec_visual_features, rec_weights_out
+        if return_features:
+            return rec_visual_features
+        if return_weights:
+            return rec_weights_out
+        return None
+        
 
     def forward(self, visual_features: torch.Tensor, tags: torch.Tensor | None = None, **kwargs) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Forward pass through the interpretable model.

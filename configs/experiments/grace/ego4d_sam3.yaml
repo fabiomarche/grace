@@ -1,5 +1,5 @@
 # @package _global_
-# GRACE on TIPSv2-L14 with eligibility traces, evaluated on Ego4D + SAM 3 masks.
+# GRACE on TIPSv2-L14 (LAION vocabulary) with eligibility traces, evaluated on Ego4D + SAM 3 masks.
 defaults:
   - /_base_image_
   - /model@model: grace
@@ -7,7 +7,7 @@ defaults:
   - override /backbone@backbone: tipsv2
   - _self_
 
-model:
+traces:
   with_traces: true
   is_traces_at_patch_level: true
   alpha_traces: 0.5

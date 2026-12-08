@@ -27,3 +27,5 @@ paper.pdf
 .vscode/
 
 .env
+
+experiments.sh
