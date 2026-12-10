@@ -1,8 +1,10 @@
 import os
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
+from matplotlib.colors import TwoSlopeNorm
 from pathlib import Path
 import yaml
-from collections import defaultdict
+import numpy as np
 import json
 import pandas as pd
 from statistics import mean
@@ -222,36 +224,30 @@ def global_deltaAP(df: pd.DataFrame, output_dir: Path = Path("plots"), margin_to
     plt.savefig(save_path, dpi=200)
     plt.close(fig)
 
+def find_best_models(df: pd.DataFrame) -> list:
+    best_models = []
+    families = ["patch_linear", "patch_quadratic", "patch_cosine_similarity"]
+    for fam in families:
+        summary_df = (
+            df[df["family"] == fam]
+            .groupby(["run_dir","label"], as_index=False, sort=False)["ap"]
+            .mean()
+            .rename(columns={"ap": "mAP_all"})
+            .sort_values(by=["mAP_all"], ascending=False)
+        )
+        best_models.append(summary_df.iloc[0]["label"])
+
+    return best_models
+
 def per_class_delta_ap(df: pd.DataFrame, output_dir: Path = Path("plots")) -> None:
 
-    baseline_summary_df = (
-        df[df["family"] == "baseline"].groupby(["run_dir", "class_name"], as_index=False, sort=False)["ap"]
-        .mean()
-        .rename(columns={"ap":"mAP_class"})
-    )
-
-    def find_best_models() -> list:
-        best_models = []
-        families = ["patch_linear", "patch_quadratic", "patch_cosine_similarity"]
-        for fam in families:
-            summary_df = (
-                df[df["family"] == fam]
-                .groupby(["run_dir","label"], as_index=False, sort=False)["ap"]
-                .mean()
-                .rename(columns={"ap": "mAP_all"})
-                .sort_values(by=["mAP_all"], ascending=False)
-            )
-            best_models.append(summary_df.iloc[0]["label"])
-
-        return best_models
-
-    best_models = find_best_models()
+    best_models = find_best_models(df=df)
 
     sub_best = df[df["label"].isin(best_models)]
     max_abs_delta = sub_best["delta_ap"].abs().max()
     x_limit = max_abs_delta * 1.35
 
-    fig, axs = plt.subplots(1, 3, figsize=(18, 7), constrained_layout=True)
+    fig, axs = plt.subplots(1, len(best_models), figsize=(18, 7), constrained_layout=True)
 
     for ax_idx, label_best_model in enumerate(best_models):
         ax = axs[ax_idx]
@@ -260,7 +256,7 @@ def per_class_delta_ap(df: pd.DataFrame, output_dir: Path = Path("plots")) -> No
             df[df["label"] == label_best_model]
             .groupby(["class_name"], as_index=False, sort=False)["delta_ap"]
             .mean()
-            .sort_values(by="delta_ap", ascending=True)
+            .sort_values(by="delta_ap", ascending=True) # since it's a delta (-inf, +inf), ascending = True correctly puts the highest to the top 
         )
 
         colors = ["seagreen" if val >= 0 else "crimson" for val in class_df["delta_ap"]]
@@ -281,6 +277,171 @@ def per_class_delta_ap(df: pd.DataFrame, output_dir: Path = Path("plots")) -> No
     plt.savefig(save_path, dpi=200)
     plt.close(fig)
 
+def bar_chart_dynamic_objects_vs_static(df: pd.DataFrame, output_dir: Path = Path("plots")) -> None:
+    best_models = find_best_models(df=df)
+
+    fig, axs = plt.subplots(1, len(best_models), figsize=(19,8), constrained_layout=True)
+    bar_thickness = 0.38
+    
+    dynamic_objects = ["hand", "phone", "bag", "leash", "ring", "rope", "face", "dog", "mower"]
+    static_objects = ["grass", "road", "wood", "cloth", "mat", "guitar"]
+
+    ordered_classes = static_objects + dynamic_objects
+    y = np.arange(len(ordered_classes))
+
+    color_map = {
+        "dynamic": "#2a9d8f",
+        "static": "#e76f51",
+    }
+    colors = [color_map["static" if obj in static_objects else "dynamic"] for obj in ordered_classes]
+
+    baseline_series = (
+        df[df["family"] == "baseline"]
+        .groupby(["class_name"])["ap"]
+        .mean()
+        .reindex(ordered_classes)
+    )
+
+    legend_handles = [
+        Patch(facecolor=color_map["dynamic"], label="Dynamic (Model)"),
+        Patch(facecolor=color_map["static"], label="Static (Model)"),
+        Patch(facecolor="#7d7d7d", label="Baseline (no traces)"),
+    ]
+
+    for ax_idx, label_best_model in enumerate(best_models):
+        ax = axs[ax_idx]
+
+        model_series = (
+            df[df["label"] == label_best_model]
+            .groupby(["class_name"])["ap"]
+            .mean()
+            .reindex(ordered_classes)
+        )
+
+        bars_best_model = ax.barh(
+            y + bar_thickness / 2,
+            model_series.values,
+            color=colors,
+            height=bar_thickness,
+        )
+        bars_baseline = ax.barh(
+            y - bar_thickness / 2,
+            baseline_series.values,
+            color="#7d7d7d",
+            height=bar_thickness,
+        )
+
+        ax.bar_label(bars_best_model, fmt="%.3f", padding=3, fontsize=7.5)
+        ax.bar_label(bars_baseline, fmt="%.3f", padding=3, fontsize=7.5, color="#4a4a4a")
+
+        # Horizontal dashed divider separating Static (bottom) and Dynamic (top) classes
+        ax.axhline(len(static_objects) - 0.5, color="black", linestyle="--", linewidth=0.9, alpha=0.6)
+
+        ax.set_yticks(y)
+        ax.set_yticklabels(ordered_classes, fontsize=9.5)
+        ax.set_title(label_best_model.replace(" (", "\n("), fontsize=11, fontweight="bold")
+        ax.set_xlabel("mAP")
+        ax.set_xlim(0.4, 1.12)
+        ax.grid(axis="x", linestyle=":", alpha=0.5)
+        ax.legend(handles=legend_handles, loc="lower left", fontsize=8, frameon=True)
+
+    fig.suptitle(
+        "Per-Class Dynamic vs. Static Objects mAP Comparison: Best Patch-Level Configurations vs. Baseline",
+        fontsize=14,
+        fontweight="bold",
+    )
+
+    save_path = os.path.join(output_dir, "per_class_ap_dynamic_vs_static.png")
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
+        
+
+def heatmap_hyperparameters_traces(df: pd.DataFrame, output_dir: Path = Path("plots")) -> None:
+    families = ["patch_linear", "patch_quadratic", "patch_cosine_similarity"]
+    baseline_map = df[df["family"] == "baseline"]["ap"].mean()
+
+    run_summary = (
+        df[df["family"].isin(families)]
+        .groupby(["run_dir", "family", "alpha", "gamma"], as_index=False)["ap"]
+        .mean()
+    )
+
+    # Global color scale bounds across all three families for fair visual comparison
+    vmin = run_summary["ap"].min()
+    vmax = run_summary["ap"].max()
+    norm = TwoSlopeNorm(vmin=vmin, vcenter=baseline_map, vmax=vmax)
+
+    fig, axs = plt.subplots(1, len(families), figsize=(18, 5.8), constrained_layout=True)
+
+    im = None
+    for ax_idx, fam in enumerate(families):
+        ax = axs[ax_idx]
+        fam_df = run_summary[run_summary["family"] == fam]
+        
+        # Build a 2D matrix: rows (Y-axis) = gamma, columns (X-axis) = alpha
+        # Using aggfunc="max" selects the best [W, s] setting when multiple windows exist
+        pivot_df = (
+            fam_df.pivot_table(index="gamma", columns="alpha", values="ap", aggfunc="max")
+            .sort_index(ascending=True)
+            .sort_index(axis=1, ascending=True)
+        )
+
+        # Mask untested (alpha, gamma) combinations so they render cleanly in light gray
+        masked_grid = np.ma.masked_invalid(pivot_df.values)
+        cmap = plt.get_cmap("RdYlGn").copy()
+        cmap.set_bad(color="#eceff4")
+
+        # Draw the heatmap cells
+        im = ax.imshow(masked_grid, cmap=cmap, norm=norm, aspect="auto")
+
+        alphas = pivot_df.columns.tolist()
+        gammas = pivot_df.index.tolist()
+
+        ax.set_xticks(range(len(alphas)), labels=[f"{a:g}" for a in alphas])
+        ax.set_yticks(range(len(gammas)), labels=[f"{g:g}" for g in gammas])
+
+        # Annotate each cell with its exact mAP (or '-' if that pair was not evaluated)
+        for i in range(len(gammas)):
+            for j in range(len(alphas)):
+                value = pivot_df.values[i, j]
+                if np.isnan(value):
+                    ax.text(j, i, "-", ha="center", va="center", color="#7b8794", fontsize=9)
+                else:
+                    # Pick white text on dark saturated cells and black text near the midpoint
+                    norm_val = norm(value)
+                    text_color = "white" if (norm_val < 0.22 or norm_val > 0.78) else "black"
+                    ax.text(
+                        j,
+                        i,
+                        f"{value:.4f}",
+                        ha="center",
+                        va="center",
+                        color=text_color,
+                        fontsize=8.5,
+                        fontweight="bold" if value == np.nanmax(pivot_df.values) else "normal",
+                    )
+
+        ax.set_title(fam, fontsize=12, fontweight="bold")
+        ax.set_xlabel("alpha (trace injection weight)", fontsize=10)
+        if ax_idx == 0:
+            ax.set_ylabel("gamma (trace accumulation gain)", fontsize=10)
+
+    # Shared colorbar anchored to the right of the three subplots
+    cbar = fig.colorbar(im, ax=axs, shrink=0.88, pad=0.02)
+    cbar.set_label(f"Macro-mAP (Baseline = {baseline_map:.4f})", fontsize=10)
+
+    fig.suptitle(
+        "Hyperparameter Sensitivity (α × γ): Patch-Level Eligibility Traces",
+        fontsize=14,
+        fontweight="bold",
+    )
+
+    save_path = os.path.join(output_dir, "heatmap_hyperparameters_patch_models.png")
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
+                
+
+
 
 if __name__ == "__main__":
     if not os.path.exists(OUTPUT_ROOT_PATH):
@@ -291,10 +452,14 @@ if __name__ == "__main__":
     df = load_results_df(from_output_root_path=OUTPUT_ROOT_PATH)
 
     families = ["patch_linear", "patch_quadratic", "patch_cosine_similarity", "frame_linear", "frame_quadratic", "frame_cosine_similarity"]
-    # for fam in families:
-    #    global_mAP_by_family(df=df, output_dir=PLOT_ROOT_PATH, family=fam)
+    for fam in families:
+        global_mAP_by_family(df=df, output_dir=PLOT_ROOT_PATH, family=fam)
 
-    # global_deltaAP(df=df, output_dir=PLOT_ROOT_PATH, margin_top=2)
-    # global_deltaAP(df=df, output_dir=PLOT_ROOT_PATH, margin_top=5)
+    global_deltaAP(df=df, output_dir=PLOT_ROOT_PATH, margin_top=2)
+    global_deltaAP(df=df, output_dir=PLOT_ROOT_PATH, margin_top=5)
 
     per_class_delta_ap(df=df, output_dir=PLOT_ROOT_PATH)
+
+    bar_chart_dynamic_objects_vs_static(df=df, output_dir=PLOT_ROOT_PATH)
+
+    heatmap_hyperparameters_traces(df=df, output_dir=PLOT_ROOT_PATH)
