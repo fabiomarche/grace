@@ -192,7 +192,8 @@ def eval_ego4d_sam(
     device: torch.device,
     max_clips: int | None = None,
     backbone_chunk_size: int = 16,
-) -> tuple[float, dict]:
+    debug_clip_idx: int | None = None,
+) -> tuple[float, dict, dict]:
     """Evaluate GRACE concept localization on the Ego4D-SAM3 video benchmark.
 
     For each batch of video clips, extracts patch embeddings via `_extract_video_patch_features`
@@ -220,6 +221,8 @@ def eval_ego4d_sam(
     backbone_chunk_size : int
         Number of valid frames forwarded at once through `backbone.encode_image` inside
         `_extract_video_patch_features`.
+    debug_clip: int, optional
+        Necessary to see how the traces work frame by frame
 
     Returns
     -------
@@ -227,6 +230,7 @@ def eval_ego4d_sam(
         - `mean_ap`: Mean Average Precision (mAP) averaged across all active ground-truth classes.
         - `details`: Dictionary keyed by `class_name`, containing `best_concept`,
           `best_concept_idx`, `ap`, `top5_concepts`, and `num_frames` evaluated.
+        - `clip_debug_details`: Dictionary keyed by `class_name`, containing ap for each frame
     """
     
     model.eval()
@@ -237,6 +241,10 @@ def eval_ego4d_sam(
 
     ap_sums = torch.zeros((num_classes, num_concepts), device=device, dtype=torch.float32)
     ap_counts = torch.zeros(num_classes, device=device, dtype=torch.long)
+
+    # If debug_clip_idx == -1, auto-select the first clip containing both "hand" and "phone"
+    resolved_debug_clip_idx: int | None = None if debug_clip_idx == -1 else debug_clip_idx
+    clip_step_records: dict[int, list[tuple[int, torch.Tensor]]] = {}
 
     clips_processed = 0
     for padded_images, valid_mask, labels_list, concepts_list in tqdm(loader, desc="Evaluating Ego4D-SAM3"):
@@ -260,6 +268,26 @@ def eval_ego4d_sam(
 
         batch_size = padded_images.shape[0]
         valid_mask_dev = valid_mask.to(device, non_blocking=True)
+
+        # Auto-pick the first clip containing at least one dynamic target object (fallback to clip 0)
+        if debug_clip_idx == -1 and resolved_debug_clip_idx is None:
+            preferred = {"hand", "phone", "bag"}
+            for b in range(batch_size):
+                if preferred & set(concepts_list[b]):
+                    resolved_debug_clip_idx = clips_processed + b
+                    logger.info(
+                        "Auto-selected clip %d (classes: %s) for temporal debug.",
+                        resolved_debug_clip_idx,
+                        concepts_list[b],
+                    )
+                    break
+            if resolved_debug_clip_idx is None:
+                resolved_debug_clip_idx = clips_processed
+                logger.info(
+                    "Fallback: selected clip %d (classes: %s) for temporal debug.",
+                    resolved_debug_clip_idx,
+                    concepts_list[0],
+                )
 
         # Extract visual features for all real frames in mini-chunks -> [B, T_max, P, D]
         visual_features, (grid_h, grid_w) = _extract_video_patch_features(
@@ -330,10 +358,16 @@ def eval_ego4d_sam(
 
                 # Flatten `gt_frame` from [grid_h, grid_w, num_classes] -> [P, num_classes]
                 frame_aps = class_aps(scores_t[b], gt_frame, num_classes)
+                global_clip_idx = clips_processed + b
+
                 for ci, ap_vec in frame_aps.items():
                     # `ap_counts[ci]` tracks only the frames where class `ci` actually appeared
                     ap_sums[ci] += ap_vec
                     ap_counts[ci] += 1
+
+                    # Store per-frame AP vectors on CPU only for the target debug clip
+                    if resolved_debug_clip_idx is not None and global_clip_idx == resolved_debug_clip_idx:
+                        clip_step_records.setdefault(ci, []).append((t, ap_vec.detach().cpu()))
 
         # 2 & 3. Run GRACE temporally and evaluate AP directly on GPU at each step (zero PCIe copies)
         model.encode_video(
@@ -369,9 +403,24 @@ def eval_ego4d_sam(
             "num_frames": count,
         }
 
+    # Build the compact per-frame JSON dictionary for the debug clip
+    clip_debug_details = {}
+    if resolved_debug_clip_idx is not None:
+        for ci, records in clip_step_records.items():
+            class_name = classes[ci]
+            if class_name not in details:
+                continue
+            best_idx = details[class_name]["best_concept_idx"]
+            clip_debug_details[class_name] = {
+                "clip_idx": resolved_debug_clip_idx,
+                "best_concept": details[class_name]["best_concept"],
+                "frames": [t for t, _ in records],
+                "frame_aps": [round(float(ap_vec[best_idx].item()), 6) for _, ap_vec in records],
+            }
+
     mean_ap = float(sum(valid_best_aps) / len(valid_best_aps)) if valid_best_aps else 0.0
     logger.info("Ego4D-SAM3 mAP (across %d active classes): %.4f", len(valid_best_aps), mean_ap)
-    return mean_ap, details
+    return mean_ap, details, clip_debug_details
 
 
 @hydra.main(config_path="../configs/experiments/grace", config_name="ego4d_sam3", version_base=None)
@@ -394,19 +443,31 @@ def main(cfg: omegaconf.DictConfig) -> None:
         collate_fn=getattr(dataset, "collate_fn", None),
     )
 
-    _, details = eval_ego4d_sam(
+    _, details, clip_debug_details = eval_ego4d_sam(
         backbone=backbone,
         model=model,
         loader=loader,
         device=device,
         max_clips=cfg.get("max_clips", None),
         backbone_chunk_size=cfg.get("backbone_chunk_size", 16),
+        debug_clip_idx=cfg.get("debug_clip_idx", None),
     )
 
     # Save the class -> concept matching next to the run's logs.
     output_dir = hydra.core.hydra_config.HydraConfig.get().runtime.output_dir
     with open(os.path.join(output_dir, "latent_class_mapping.json"), "w", encoding="utf-8") as f:
         json.dump(details, f, indent=4)
+
+    if cfg.get("debug_clip_idx", None) is not None:
+        debug_path = os.path.join(output_dir, "clip_trace_debug.json")
+        with open(debug_path, "w", encoding="utf-8") as f:
+            json.dump(clip_debug_details, f, indent=4)
+        logger.info(
+            "Saved temporal clip trace debug data (%d classes) to %s",
+            len(clip_debug_details),
+            debug_path,
+        )
+    
     logger.info("Saved the class-to-concept matching to %s", os.path.join(output_dir, "latent_class_mapping.json"))
 
     logger.info("All done!")

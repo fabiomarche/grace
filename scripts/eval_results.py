@@ -9,6 +9,7 @@ import json
 import pandas as pd
 from statistics import mean
 from typing import Literal
+import math
 
 OUTPUT_ROOT_PATH = Path("outputs")
 PLOT_ROOT_PATH = Path("plots")
@@ -439,9 +440,248 @@ def heatmap_hyperparameters_traces(df: pd.DataFrame, output_dir: Path = Path("pl
     save_path = os.path.join(output_dir, "heatmap_hyperparameters_patch_models.png")
     plt.savefig(save_path, dpi=200)
     plt.close(fig)
-                
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import yaml
 
 
+def ensure_temporal_debug_jsons(
+    df: pd.DataFrame,
+    debug_root_dir: Path = Path("temporal_debug_best_models"),
+    debug_clip_idx: int = -1,
+    gpu_id: int = 1,
+    max_clips: int | None = None,
+) -> dict[str, tuple[str, Path]]:
+    """
+    Find the Baseline and the best run (highest macro-mAP) for each patch trace family.
+    For each model, if `clip_trace_debug.json` already exists, skip evaluation completely;
+    otherwise launch `evals/ego4d_sam3.py` using the exact Hydra config of that winning run.
+
+    Returns
+    -------
+    dict[str, tuple[str, Path]]
+        Mapping `family -> (winning_label, path_to_clip_trace_debug_json)`.
+    """
+    target_families = [
+        "baseline",
+        "patch_linear",
+        "patch_quadratic",
+        "patch_cosine_similarity",
+    ]
+
+    # Compute macro-mAP per individual run to select the exact winner of each family
+    run_summary = (
+        df[df["family"].isin(target_families)]
+        .groupby(["run_dir", "family", "label"], as_index=False)["ap"]
+        .mean()
+    )
+
+    resolved_jsons: dict[str, tuple[str, Path]] = {}
+
+    for fam in target_families:
+        fam_runs = run_summary[run_summary["family"] == fam]
+        if fam_runs.empty:
+            raise ValueError(f"No runs found in DataFrame for family '{fam}'.")
+
+        best_row = fam_runs.sort_values(by="ap", ascending=False).iloc[0]
+        best_label = str(best_row["label"])
+        orig_run_dir = Path(best_row["run_dir"])
+
+        target_dir = debug_root_dir / fam
+        debug_json_path = target_dir / "clip_trace_debug.json"
+
+        # Cache check: if the JSON is already on disk, do NOT run evals/ego4d_sam3.py
+        if debug_json_path.exists():
+            print(f"[CACHE HIT] Skipping '{fam}' ({best_label}) -> found {debug_json_path}")
+            resolved_jsons[fam] = (best_label, debug_json_path)
+            continue
+
+        # Read the winning run's original .hydra/config.yaml to mirror its exact parameters
+        orig_cfg_path = orig_run_dir / ".hydra" / "config.yaml"
+        with open(orig_cfg_path, "r", encoding="utf-8") as f:
+            orig_cfg = yaml.safe_load(f)
+
+        traces_cfg = orig_cfg.get("traces", {})
+
+        # Build CLI overrides (`++` adds the key if absent or overrides it if already present)
+        cmd = [
+            sys.executable,
+            "evals/ego4d_sam3.py",
+            f"resume_from={orig_cfg['resume_from']}",
+            f"batch_size={orig_cfg.get('batch_size', 4)}",
+            f"num_workers={orig_cfg.get('num_workers', 4)}",
+            f"++backbone_chunk_size={orig_cfg.get('backbone_chunk_size', 16)}",
+            f"++debug_clip_idx={debug_clip_idx}",
+            f"hydra.run.dir={target_dir.as_posix()}",
+            f"traces.with_traces={traces_cfg.get('with_traces', False)}",
+        ]
+
+        if traces_cfg.get("with_traces", False):
+            cmd.extend([
+                f"traces.is_traces_at_patch_level={traces_cfg.get('is_traces_at_patch_level', True)}",
+                f"traces.decay_traces={traces_cfg['decay_traces']}",
+                f"traces.alpha_traces={traces_cfg['alpha_traces']}",
+                f"traces.gamma_traces={traces_cfg['gamma_traces']}",
+            ])
+            if traces_cfg.get("size_sliding_window_past_embeddings") is not None:
+                cmd.append(
+                    f"traces.size_sliding_window_past_embeddings={traces_cfg['size_sliding_window_past_embeddings']}"
+                )
+            if traces_cfg.get("fill_past_embeddings_every") is not None:
+                cmd.append(
+                    f"traces.fill_past_embeddings_every={traces_cfg['fill_past_embeddings_every']}"
+                )
+
+        if max_clips is not None:
+            cmd.append(f"++max_clips={max_clips}")
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = "."
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+
+        print(f"[RUNNING] Generating temporal debug JSON for '{fam}' ({best_label})...")
+        subprocess.run(cmd, env=env, check=True)
+
+        resolved_jsons[fam] = (best_label, debug_json_path)
+
+    return resolved_jsons
+
+
+def temporal_ap_curve_of_objects(
+    df: pd.DataFrame,
+    output_dir: Path = Path("plots"),
+    debug_root_dir: Path = Path("temporal_debug_best_models"),
+    objects_to_track: list = ["hand", "phone", "bag"],
+    debug_clip_idx: int = -1,
+    gpu_id: int = 1,
+    max_clips: int | None = None,
+) -> None:
+    os.makedirs(output_dir, exist_ok=True)
+    valid_classes = sorted(set(df["class_name"]))
+    
+    if not set(objects_to_track) <= set(valid_classes):
+        raise ValueError(
+            f"The parameter 'objects_to_track' must contain valid dataset class names. "
+            f"Passed: {objects_to_track}, valid classes: {valid_classes}"
+        )
+    
+    # Ensure all 4 debug JSONs exist (run eval only for missing ones)
+    json_map = ensure_temporal_debug_jsons(
+        df=df,
+        debug_root_dir=debug_root_dir,
+        debug_clip_idx=debug_clip_idx,
+        gpu_id=gpu_id,
+        max_clips=max_clips,
+    )
+
+    _, base_json_path = json_map["baseline"]
+    with open(base_json_path, "r", encoding="utf-8") as f:
+        base_data = json.load(f)
+
+    available_classes = sorted(base_data.keys())
+
+    # Ordered intersection between requested objects and objects actually annotated in this clip
+    tracked_objects = [obj for obj in objects_to_track if obj in base_data]
+    missing_objects = [obj for obj in objects_to_track if obj not in base_data]
+
+    if not tracked_objects:
+        raise ValueError(
+            f"None of the requested objects {objects_to_track} are present in the debug clip. "
+            f"Available classes in this clip: {available_classes}"
+        )
+
+    if missing_objects:
+        print(
+            f"[INFO] Skipping {missing_objects} (not annotated in this clip). "
+            f"Plotting intersection: {tracked_objects}"
+        )
+
+    patch_families = ["patch_linear", "patch_quadratic", "patch_cosine_similarity"]
+    family_colors = {
+        "patch_linear": "#0d9488",
+        "patch_quadratic": "#2563eb",
+        "patch_cosine_similarity": "#7c3aed",
+    }
+
+    n_rows = len(patch_families)
+    n_cols = len(tracked_objects)
+
+    fig, axs = plt.subplots(
+        n_rows,
+        n_cols,
+        figsize=(6.5 * n_cols, 3.6 * n_rows),
+        squeeze=False,
+        constrained_layout=True,
+    )
+
+    for row_idx, fam in enumerate(patch_families):
+        fam_label, fam_json_path = json_map[fam]
+        with open(fam_json_path, "r", encoding="utf-8") as f:
+            fam_data = json.load(f)
+
+        color = family_colors[fam]
+
+        for col_idx, cls_name in enumerate(tracked_objects):
+            ax = axs[row_idx, col_idx]
+
+            frames = np.array(base_data[cls_name]["frames"], dtype=int)
+            base_ap = np.array(base_data[cls_name]["frame_aps"], dtype=float)
+            trace_ap = np.array(fam_data[cls_name]["frame_aps"], dtype=float)
+
+            ax.plot(
+                frames,
+                base_ap,
+                label="Baseline (no traces)",
+                color="#64748b",
+                linestyle="--",
+                linewidth=1.5,
+            )
+            ax.plot(
+                frames,
+                trace_ap,
+                label=fam_label,
+                color=color,
+                linewidth=2.0,
+            )
+            ax.fill_between(
+                frames,
+                base_ap,
+                trace_ap,
+                where=(trace_ap > base_ap),
+                color=color,
+                alpha=0.15,
+                interpolate=True,
+            )
+
+            ax.set_ylim(-0.03, 1.05)
+            ax.grid(True, linestyle=":", alpha=0.6)
+            ax.set_title(f"{cls_name} — {fam_label}", fontsize=10.5, fontweight="bold")
+
+            if row_idx == n_rows - 1:
+                ax.set_xlabel("Frame index (t)", fontsize=10)
+            if col_idx == 0:
+                ax.set_ylabel("Frame-level AP", fontsize=10)
+
+            ax.legend(loc="lower right", fontsize=8, frameon=True)
+
+    clip_id = base_data[tracked_objects[0]]["clip_idx"]
+    fig.suptitle(
+        f"Frame-by-Frame AP Trajectory (Ego4D Clip #{clip_id}): Best Trace Models vs Baseline",
+        fontsize=13,
+        fontweight="bold",
+    )
+
+    object_str = "_".join(objects_to_track)
+    save_path = os.path.join(output_dir, f"ap_temporal_curve_{object_str}.png")
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
 
 if __name__ == "__main__":
     if not os.path.exists(OUTPUT_ROOT_PATH):
@@ -452,14 +692,21 @@ if __name__ == "__main__":
     df = load_results_df(from_output_root_path=OUTPUT_ROOT_PATH)
 
     families = ["patch_linear", "patch_quadratic", "patch_cosine_similarity", "frame_linear", "frame_quadratic", "frame_cosine_similarity"]
-    for fam in families:
-        global_mAP_by_family(df=df, output_dir=PLOT_ROOT_PATH, family=fam)
+    # for fam in families:
+    #     global_mAP_by_family(df=df, output_dir=PLOT_ROOT_PATH, family=fam)
 
-    global_deltaAP(df=df, output_dir=PLOT_ROOT_PATH, margin_top=2)
-    global_deltaAP(df=df, output_dir=PLOT_ROOT_PATH, margin_top=5)
+    # global_deltaAP(df=df, output_dir=PLOT_ROOT_PATH, margin_top=2)
+    # global_deltaAP(df=df, output_dir=PLOT_ROOT_PATH, margin_top=5)
 
-    per_class_delta_ap(df=df, output_dir=PLOT_ROOT_PATH)
+    # per_class_delta_ap(df=df, output_dir=PLOT_ROOT_PATH)
 
-    bar_chart_dynamic_objects_vs_static(df=df, output_dir=PLOT_ROOT_PATH)
+    # bar_chart_dynamic_objects_vs_static(df=df, output_dir=PLOT_ROOT_PATH)
 
-    heatmap_hyperparameters_traces(df=df, output_dir=PLOT_ROOT_PATH)
+    # heatmap_hyperparameters_traces(df=df, output_dir=PLOT_ROOT_PATH)
+
+    temporal_ap_curve_of_objects(
+        df=df,
+        output_dir=PLOT_ROOT_PATH,
+        debug_root_dir=Path("temporal_debug_best_models"),
+        objects_to_track=["hand", "phone","bag"],
+    )
