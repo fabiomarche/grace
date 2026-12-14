@@ -14,6 +14,7 @@ import torch
 import torch.utils.checkpoint
 from torch import nn
 from torch.nn import functional as F
+import math
 
 from models.base import InterpretableCLIP
 
@@ -47,6 +48,110 @@ ProjType = Literal["linear", "linear_nobias", "mlp", "identity", "ortholinear"]
 ScoringActFunc = Literal["softplus", "tanh", "sigmoid", "identity"]
 
 
+class SpatialTraceKernel(nn.Module):
+    """
+    2D depthwise spatial diffusion kernel over the `[H_grid, W_grid]` patch grid.
+
+    Spreads patch-level eligibility traces to immediate spatial neighbors using either
+    a radial exponential (`beta ** d`) or Gaussian (`exp(-d^2 / (2 * beta^2))`) profile,
+    where `d` is the Euclidean distance in patch units from the kernel center.
+    
+    Note that each dimension of the kernl must be scaled to the actual dimension of a patch, 
+    in other words: a 1x1 kernel is simply considering one patch only, whereas a 3x3 kernel 
+    is considering 9 patches in total.
+
+    The idea of the kernel is to mantain as they are the traces in the center of the kernel, 
+    and smoothing them while they are going to the borders.
+
+    To visualize it suppose to have a image of 4x4 patches. 
+    On the left the 1x1 kernl case, whereas on the right the 3x3 kernel
+    | --- | --- | --- | --- |                                       | --- | --- | --- | --- |                              
+    |  K  |     |     |     |                                       |  K  |  K  |  K  |     |
+    | --- | --- | --- | --- |                                       | --- | --- | --- | --- |
+    |     |     |     |     |                                       |  K  |  K  |  K  |     |
+    | --- | --- | --- | --- |                                       | --- | --- | --- | --- |
+    |     |     |     |     |                                       |  K  |  K  |  K  |     |
+    | --- | --- | --- | --- |                                       | --- | --- | --- | --- | 
+    |     |     |     |     |                                       |     |     |     |     |
+    | --- | --- | --- | --- |                                       | --- | --- | --- | --- | 
+    
+    With traces of shape [B, P, num_concepts], they will be updated by 
+    being convolutioned by a kernel of dim [B, K, num_concept], where K < P and 
+    K = kernel_dim and P = num_patches. 
+    """
+    def __init__(
+        self,
+        kernel_size: int = 1,
+        k_type: Literal["gaussian", "exponential"] = "gaussian",
+        beta: float = 0.5,
+        normalize: bool = True,
+    ):
+        super().__init__()
+
+        if kernel_size < 1 or kernel_size % 2 == 0:
+            raise ValueError(f"Kernel size must be a positive non-zero odd integer. Current kernel_size passed: {kernel_size}")
+        if beta < 0:
+            raise ValueError(f"beta must be non-negative, got {beta}.")
+        
+        self.kernel_size = kernel_size
+        self.k_type = k_type
+        self.beta = beta
+        self.normalize = normalize
+
+        # What we're doing here is the following. Suppose to have a kernel size of 5
+        # - By doing kernel_size // 2 we're finding the center of it. Indeed, by thinking the kernel as a 5x5 matrix,
+        #   5//2 = 2 --> the center is exactly at coordinates [2,2].
+        # - Then we generate a 1D tensor going from [-2,2]. In other words, we can see our kernel as a 1D tensor,
+        #   whose center is in coordinate 0. abs_distance will thus be [-2, -1, 0, 1, 2]
+        # - Then we use .meshgrid() which creates a grid of coordinates specificed by the 1D tensors passed as input.
+        #   In other words it creates two 5x5 matrices. The first one (xx) where [-2, -1, 0, 1, 2] is repetead over the rows,
+        #   and yy where [-2, -1, 0, 1, 2] is repeated over the columns. by doing this we are able to vectorize the distance computation
+        radius = self.kernel_size // 2
+        abs_distances = torch.arange(-radius, radius + 1, dtype=torch.float32)
+        xx, yy = torch.meshgrid(abs_distances, abs_distances, indexing="ij")
+        dist_sq = xx**2 + yy**2
+
+        if kernel_size == 1 or beta == 0.0:
+            weights = (dist_sq == 0).float()
+        elif k_type == "exponential":
+            weights = torch.where(dist_sq == 0, torch.ones_like(dist_sq,), torch.sqrt(dist_sq) ** beta)
+        else:
+            weights = torch.exp(-dist_sq / (2.0 * (beta**2)))
+
+        if normalize:
+            weights = weights / weights.sum()
+
+        # At this point 'weights' has shape [K,K] containing the weights
+        # We reshape it as [1,1,K,K] and register it as a buffer, so PyTorch will put it in GPU when indicated
+        self.register_buffer("kernel", weights.view(1,1,kernel_size, kernel_size))
+
+    def forwad(self, traces: torch.Tensor, patch_grid_hw: tuple[int, int] | None = None) -> torch.Tensor:
+        """Apply spatial diffusion to `traces` of shape `[B, P, num_concepts]`."""
+        if self.kernel_size == 1 or self.beta == 0.0:
+            return traces
+
+        batch_size, num_patches, num_concepts = traces.shape
+        if patch_grid_hw is None:
+            side = math.isqrt(num_patches)
+            if side * side != num_patches:
+                raise ValueError(f"Cannot infer square grid from num_patches={num_patches}; pass `patch_grid_hw=(H, W)` explicitly.")
+            grid_h, grid_w = side, side
+        else:
+            grid_h, grid_w = patch_grid_hw
+            if grid_h * grid_w != num_patches:
+                raise ValueError(f"`patch_grid_hw={patch_grid_hw}` does not match `num_patches={num_patches}`.")
+
+        # [B, P, num_concepts] -> [B, num_concepts, grid_h, grid_w]
+        x = traces.view(batch_size, grid_h, grid_w, num_concepts).permute(0, 3, 1, 2).contiguous()
+
+        # Depthwise 2D convolution: each concept channel diffuses independently across space
+        weight = self.kernel.expand(num_concepts, 1, self.kernel_size, self.kernel_size)
+        x_diffused = F.conv2d(x, weight, padding=self.kernel_size // 2, groups=num_concepts)
+
+        # [B, C, H, W] -> [B, P, C]
+        return x_diffused.permute(0, 2, 3, 1).reshape(batch_size, num_patches, num_concepts)
+
+
 class Grace(InterpretableCLIP):
     """Interpretable CLIP-like model with a concepts bottleneck and contrastive-based disentanglement."""
 
@@ -77,11 +182,15 @@ class Grace(InterpretableCLIP):
         # Eligibility traces parameters
         with_traces: bool = False,
         is_traces_at_patch_level: bool = None,
+        traces_after_softmax: bool = True,
         alpha_traces: float | None = None,
         gamma_traces: float | None = None,
         decay_traces: Literal["linear", "quadratic", "cosine_similarity"] = "linear",
         size_sliding_window_past_embeddings: int | None = None,
         fill_past_embeddings_every: int | None = None,
+        kernel_size_traces: int = 1,
+        kernel_type_traces: Literal["gaussian", "exponential"] = "gaussian",
+        beta_traces: float = 0.0,
         **kwargs,
     ) -> None:
         """GRACE: a concepts bottleneck that decomposes visual embeddings into weighted text concepts.
@@ -137,6 +246,10 @@ class Grace(InterpretableCLIP):
         is_traces_at_patch_level: bool, optional
             It separates two distinct behaviours of the traces. If True there will be traces
             for each patch [B,P,num_concepts], if not there will be only one pair of traces [B, num_concepts]
+        traces_after_softmax: bool
+            It allows to control where to compute and aggregate the traces. If True it does the computation and the 
+            aggregation on the already softmaxed concepts (we must re-normalize after adding the traces), otherwise
+            the computation is directly done on logits
         alpha_traces: float, optional
             It is the hyperparameter to regulate how strong we want the traces to influence 
             the weights
@@ -156,6 +269,14 @@ class Grace(InterpretableCLIP):
             a high probability, very similar, leading to a high similarity and thus to a very small
             decay of the traces. This hyperparameter regulates how frequent we push the embeddings into
             the sliding window
+        kernel_size_traces: int
+            Sliding kernel which contains the weights (not learnable) whose traces must be multiplied with
+        kernel_type_traces: Literal
+            It indicates the type of the kernel, which highly influentiates how the kernel weights decay from
+            the center. Using a gaussian kernel we have a softer kernel at the center but a harsher one at the border,
+            whereas using an exponential kernel the behaviour is sharper 
+        beta_traces: float
+            It regulates the weights inside the kernel
         """
 
         super().__init__(features_size, text_concepts, concepts_embds)
@@ -191,6 +312,7 @@ class Grace(InterpretableCLIP):
         assert decay_traces in ["linear", "quadratic", "cosine_similarity"], f"Invalid decay_traces strategy: {decay_traces}"
         self.with_traces = with_traces
         self.is_traces_at_patch_level = is_traces_at_patch_level
+        self.traces_after_softmax = traces_after_softmax
         self.alpha_traces = alpha_traces
         self.gamma_traces = gamma_traces
         self.decay_traces = decay_traces
@@ -217,14 +339,18 @@ class Grace(InterpretableCLIP):
         logger.info("Flags: symm_jsd=%s, gram_regularization=%s, center_before_activations=%s", self.symm_jsd, self.gram_regularization, self.center_before_activations)
         if self.with_traces:
             logger.info(
-                "Eligibility traces: with_traces=%s, is_traces_at_patch_level=%s, alpha_traces=%s, gamma_traces=%s, decay_traces=%s, size_sliding_window_past_embeddings=%s, fill_past_embeddings_every=%s",
+                "Eligibility traces: with_traces=%s, is_traces_at_patch_level=%s, traces_after_softmax=%s, alpha_traces=%s, gamma_traces=%s, decay_traces=%s, size_sliding_window_past_embeddings=%s, fill_past_embeddings_every=%s, kernel_size_traces=%d, kernel_type_traces=%s, beta_traces=%f",
                 self.with_traces,
                 self.is_traces_at_patch_level,
+                self.traces_after_softmax,
                 self.alpha_traces,
                 self.gamma_traces,
                 self.decay_traces,
                 self.size_sliding_window_past_embeddings,
                 self.fill_past_embeddings_every,
+                kernel_size_traces,
+                kernel_type_traces,
+                beta_traces
             )
         if kwargs:
             logger.info("Additional (unrecognized) keyword arguments: %s", kwargs)
@@ -237,6 +363,14 @@ class Grace(InterpretableCLIP):
 
         if self.with_traces:
             self.reset_temporal_state()
+            self.spatial_kernel = None
+            if self.is_traces_at_patch_level:
+                self.spatial_kernel = SpatialTraceKernel(
+                    kernel_size=kernel_size_traces,
+                    k_type=kernel_type_traces,
+                    beta=beta_traces,
+                    normalize=True,
+                )
 
     def reset_temporal_state(self) -> None:
         """Reset temporal state"""
@@ -411,12 +545,8 @@ class Grace(InterpretableCLIP):
         # Reconstruct the original features as a weighted sum of (normalized) concepts
         return rec_weights, rec_weights @ F.normalize(concepts, dim=-1)
 
-    def _reconstruct_from_features(self, visual_features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute instantaneous concept weights and reconstructed features from visual embeddings.
-
-        Works seamlessly on any leading dimensions (e.g. `[L, features_size]` for images or
-        `[B, P, features_size]` for a video frame slice).
-        """
+    def _compute_raw_logits(self, visual_features: torch.Tensor) -> torch.Tensor:
+        """Compute raw (highlighted) pre-gating, pre-softmax concept logits of shape `[..., num_concepts]`."""
         if self.center_before_activations:
             centered_visual_features = F.normalize(visual_features, p=2, dim=-1) - F.normalize(self.mean_visual_embds, p=2, dim=-1)
             activations = F.normalize(centered_visual_features, dim=-1) @ F.normalize(self.concepts.weight.detach(), dim=-1).T
@@ -425,12 +555,16 @@ class Grace(InterpretableCLIP):
 
         # Highlight (rescale) concept activations with a per-sample saliency score
         scores = self.visual_highlighter_proj(visual_features)
-        highlighted_activations = activations * scores
+        return activations * scores
 
-        # Reconstruct visual features from the highlighted activations
-        rec_weights, rec_visual_features = self._reconstruct(highlighted_activations)
+    def _reconstruct_from_features(self, visual_features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute instantaneous concept weights and reconstructed features from visual embeddings.
 
-        return rec_weights, rec_visual_features
+        Works seamlessly on any leading dimensions (e.g. `[L, features_size]` for images or
+        `[B, P, features_size]` for a video frame slice).
+        """
+        highlighted_activations = self._compute_raw_logits(visual_features=visual_features)
+        return self._reconstruct(highlighted_activations)
 
     def encode_image(self, visual_features: torch.Tensor, return_weights: bool = False) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Encode visual features through the concepts bottleneck.
@@ -468,6 +602,7 @@ class Grace(InterpretableCLIP):
         return_weights: bool = False,
         return_features: bool = True,
         on_step=None,
+        patch_grid_hw: tuple[int, int] | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
         """
         Encode a batch of video visual features frame-by-frame with optional eligibility traces.
@@ -490,7 +625,9 @@ class Grace(InterpretableCLIP):
         on_step : callable, optional
             Optional callback `on_step(t, rec_features, rec_weights)` invoked at every timestep `t`
             directly on GPU (e.g., to compute per-frame APs on the fly without storing full videos).
-
+        patch_grid_hw: tuple
+            Useful for understaing the size of the grid. (Needed inside the kernel functionalities)
+        
         Returns
         -------
         torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None
@@ -525,29 +662,45 @@ class Grace(InterpretableCLIP):
             # projections and trace updates run at full precision even if extracted in bfloat16.
             feat_t = visual_features[:, t].float()  # [B, P, features_size]
 
-            # Static frame-level decomposition:
-            #   - rec_weights  : [B, P, num_concepts] (non-negative concept activations per patch)
-            #   - rec_features : [B, P, features_size] (reconstructed patch embeddings)
-            rec_weights, rec_features = self._reconstruct_from_features(feat_t)
+            if not self.with_traces:
+                # Static frame-level decomposition:
+                #   - rec_weights  : [B, P, num_concepts] (non-negative concept activations per patch)
+                #   - rec_features : [B, P, features_size] (reconstructed patch embeddings)
+                rec_weights, rec_features = self._reconstruct_from_features(feat_t)
 
-            if self.with_traces:
+            else:
+                raw_logits = self._compute_raw_logits(feat_t)
                 # On the first frame (t = 0), initialize the eligibility trace buffer with zeros.
                 # Note on spatial granularity `N` returned by `_aggregate_granularity`:
                 #   - If `is_traces_at_patch_level=True`  -> N = P (one trace vector per patch: [B, P, num_concepts])
                 #   - If `is_traces_at_patch_level=False` -> N = 1 (one global trace per frame: [B, 1, num_concepts])
                 if self.traces is None:
-                    self.traces = torch.zeros_like(self._aggregate_granularity(rec_weights))  # [B, N, num_concepts]
+                    self.traces = torch.zeros_like(self._aggregate_granularity(raw_logits))  # [B, N, num_concepts]
                     if self.decay_traces == "cosine_similarity":
                         # Sliding window buffer of past visual embeddings: [B, N, W, features_size] (initially W = 1)
                         self.past_embeddings = self._aggregate_granularity(feat_t).unsqueeze(2)
 
+                if self.is_traces_at_patch_level and self.counter_frames > 0:
+                    self.traces = self.spatial_kernel(self.traces, patch_grid_hw=patch_grid_hw)
+
                 self.counter_frames += 1
 
-                # Inject temporal memory into current concept activations and re-normalize so weights
-                # remain a valid probability distribution along the concept dimension (`sum = 1`).
-                # If N = 1 (frame-level traces), `[B, 1, num_concepts]` broadcasts across all `P` patches.
-                rec_weights = rec_weights + self.alpha_traces * self.traces
-                rec_weights = rec_weights / rec_weights.sum(dim=-1, keepdim=True)
+                if self.traces_after_softmax:
+                    # Inject temporal memory into current concept activations and re-normalize so weights
+                    # remain a valid probability distribution along the concept dimension (`sum = 1`).
+                    # If N = 1 (frame-level traces), `[B, 1, num_concepts]` broadcasts across all `P` patches.
+                    rec_weights, rec_features = self._reconstruct(raw_logits)
+                    rec_weights = rec_weights + self.alpha_traces * self.traces
+                    rec_weights = rec_weights / rec_weights.sum(dim=-1, keepdim=True)
+                    trace_source = rec_weights
+                else:
+                    # Add traces to pre-gating logits, then apply gating + temperature-scaled softmax
+                    updated_logits = raw_logits + self.alpha_traces * self.traces
+                    rec_weights, rec_features = self._reconstruct(updated_logits)
+                    
+                    # Clamp at 0 when updating the trace buffer so negative cosine similarities do not drift
+                    trace_source = torch.clamp(updated_logits, min=0.0)
+
 
                 if self.decay_traces == "cosine_similarity":
                     current_embedding = self._aggregate_granularity(feat_t)  # [B, N, features_size]
@@ -592,7 +745,7 @@ class Grace(InterpretableCLIP):
                 # Decay previous traces and accumulate the newly updated concept activations:
                 #   new_traces = decay_factor * self.traces + gamma_traces * aggregated(rec_weights)
                 new_traces = self._get_traces(
-                    weights=self._aggregate_granularity(rec_weights),
+                    weights=self._aggregate_granularity(trace_source),
                     current_embedding=current_embedding,
                     avg_past_embeddings=avg_past_embeddings,
                 )
