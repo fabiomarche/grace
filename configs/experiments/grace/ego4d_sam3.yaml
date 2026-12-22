@@ -10,11 +10,16 @@ defaults:
 traces:
   with_traces: true
   is_traces_at_patch_level: true
-  alpha_traces: 0.5
-  gamma_traces: 0.8
-  decay_traces: linear
+  traces_after_softmax: true
+  alpha_traces: 0.1
+  gamma_traces: 0.1
+  decay_traces: quadratic
   size_sliding_window_past_embeddings: 5
   fill_past_embeddings_every: 2
+  kernel_size_traces: 1
+  kernel_type_traces: gaussian
+  beta_traces: 0.0
+
 
 # Each dataset item is a full variable-length clip [T, 3, H, W]
 batch_size: 1

@@ -29,6 +29,9 @@ paper.pdf
 .env
 
 experiments.sh
+run_logits_scaled.sh
 
 plots/
 temporal_debug_best_models/
+plots_phase1_post_softmax_1x1/
+outputs_logits_scaled/

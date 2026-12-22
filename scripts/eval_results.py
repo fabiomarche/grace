@@ -1,4 +1,5 @@
 import os
+import sys
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 from matplotlib.colors import TwoSlopeNorm
@@ -10,9 +11,12 @@ import pandas as pd
 from statistics import mean
 from typing import Literal
 import math
+import subprocess
 
 OUTPUT_ROOT_PATH = Path("outputs")
 PLOT_ROOT_PATH = Path("plots")
+SCALED_LOGITS_DIR = Path("outputs_logits_scaled")
+RUN_SCALED = False
 
 def load_results_df(from_output_root_path: Path = Path("outputs")) -> pd.DataFrame:
     rows = []
@@ -21,28 +25,45 @@ def load_results_df(from_output_root_path: Path = Path("outputs")) -> pd.DataFra
         config_path = output_json.parent / ".hydra" / "config.yaml"
 
         with open(config_path, "r", encoding="utf-8") as file:
-            traces_config = yaml.safe_load(file)["traces"]
+            traces_config = yaml.safe_load(file).get("traces", {})
 
         with open(output_json, "r", encoding="utf-8") as file:
             json_data = json.load(file)
 
-        with_traces = bool(traces_config["with_traces"])
+        with_traces = bool(traces_config.get("with_traces", False))
         if not with_traces:
             family = "baseline"
             label = "Baseline (no traces)"
             alpha = gamma = window = fill_every = None
+            traces_after_softmax = True
+            kernel_size = 1
+            kernel_type = "gaussian"
+            beta = 0.0
         else:
-            level = "patch" if traces_config["is_traces_at_patch_level"] else "frame"
+            level = "patch" if traces_config.get("is_traces_at_patch_level", False) else "frame"
             decay = traces_config["decay_traces"]
             family = f"{level}_{decay}"
             alpha = float(traces_config["alpha_traces"])
             gamma = float(traces_config["gamma_traces"])
             window = int(traces_config["size_sliding_window_past_embeddings"]) if decay == "cosine_similarity" else None
             fill_every = int(traces_config["fill_past_embeddings_every"]) if decay == "cosine_similarity" else None
-            label = f"{family} (α={alpha}, γ={gamma})"
 
+            traces_after_softmax = bool(traces_config.get("traces_after_softmax", True))
+            raw_k_size = traces_config.get("kernel_size_traces", 1)
+            raw_k_type = traces_config.get("kernel_type_traces", "gaussian")
+            raw_beta = traces_config.get("beta_traces", 0.0)
+
+            kernel_size = int(raw_k_size) if (level == "patch" and raw_k_size is not None) else 1
+            kernel_type = str(raw_k_type) if raw_k_type is not None else "gaussian"
+            beta = float(raw_beta) if (level == "patch" and raw_beta is not None) else 0.0
+
+            label = f"{family} (α={alpha}, γ={gamma})"
             if window is not None:
                 label += f" [W={window}, s={fill_every}]"
+            if not traces_after_softmax:
+                label += " [logits]"
+            if level == "patch" and kernel_size > 1:
+                label += f" [K={kernel_size}x{kernel_size} {kernel_type}, β={beta:g}]"
 
         for class_name, info in json_data.items():
             top5_aps = [item["ap"] for item in info["top5_concepts"]]
@@ -51,10 +72,14 @@ def load_results_df(from_output_root_path: Path = Path("outputs")) -> pd.DataFra
                 "family": family,
                 "label": label,
                 "with_traces": with_traces,
+                "traces_after_softmax": traces_after_softmax,
                 "alpha": alpha,
                 "gamma": gamma,
                 "window": window,
                 "fill_every": fill_every,
+                "kernel_size": kernel_size,
+                "kernel_type": kernel_type,
+                "beta": beta,
                 "class_name": class_name,
                 "ap": info["ap"],
                 "best_concept": info["best_concept"],
@@ -67,8 +92,10 @@ def load_results_df(from_output_root_path: Path = Path("outputs")) -> pd.DataFra
     df = pd.DataFrame(rows)
 
     # Here we rename the baseline subdf so that we can make comparisons after
-    base = df[df["family"] == "baseline"][["class_name", "ap", "best_concept"]].rename(
-        columns={"ap": "ap_baseline", "best_concept": "best_concept_baseline"}
+    base = (
+        df[df["family"] == "baseline"][["class_name", "ap", "best_concept"]]
+        .drop_duplicates(subset=["class_name"])
+        .rename(columns={"ap": "ap_baseline", "best_concept": "best_concept_baseline"})
     )
 
     # It is basically a join over the benchmark class (i.e. each name of the object present in the benchmark)
@@ -93,7 +120,14 @@ def get_colors_by_families_scores(families: pd.Series, scores: pd.Series, baseli
 def global_mAP_by_family(
     df: pd.DataFrame,
     output_dir: Path = Path("plots"),
-    family: Literal["patch_linear", "patch_quadratic", "patch_cosine_similarity", "frame_linear", "frame_quadratic", "frame_cosine_similarity"] = "patch_linear"
+    family: Literal[
+        "patch_linear",
+        "patch_quadratic",
+        "patch_cosine_similarity",
+        "frame_linear",
+        "frame_quadratic",
+        "frame_cosine_similarity"
+    ] = "patch_linear"
     ) -> None:
     
     summary_df = (
@@ -357,19 +391,34 @@ def bar_chart_dynamic_objects_vs_static(df: pd.DataFrame, output_dir: Path = Pat
     plt.close(fig)
         
 
-def heatmap_hyperparameters_traces(df: pd.DataFrame, output_dir: Path = Path("plots")) -> None:
+def heatmap_hyperparameters_traces(
+        df: pd.DataFrame,
+        output_dir: Path = Path("plots"),
+        traces_after_softmax: bool = True,
+        kernel_size: int = 1,
+    ) -> None:
     families = ["patch_linear", "patch_quadratic", "patch_cosine_similarity"]
     baseline_map = df[df["family"] == "baseline"]["ap"].mean()
 
+    filtered_df = df[
+        df["family"].isin(families)
+        & (df["traces_after_softmax"]  == traces_after_softmax)
+        & (df["kernel_size"] == kernel_size)
+    ]
+
+    if filtered_df.empty:
+        print(f"[INFO] Skipping heatmap (traces_after_softmax={traces_after_softmax}, kernel_size={kernel_size}): no runs found.")
+        return
+
     run_summary = (
-        df[df["family"].isin(families)]
+        filtered_df
         .groupby(["run_dir", "family", "alpha", "gamma"], as_index=False)["ap"]
         .mean()
     )
 
     # Global color scale bounds across all three families for fair visual comparison
-    vmin = run_summary["ap"].min()
-    vmax = run_summary["ap"].max()
+    vmin = min(run_summary["ap"].min(), baseline_map - 1e-6)
+    vmax = max(run_summary["ap"].max(), baseline_map + 1e-6)
     norm = TwoSlopeNorm(vmin=vmin, vcenter=baseline_map, vmax=vmax)
 
     fig, axs = plt.subplots(1, len(families), figsize=(18, 5.8), constrained_layout=True)
@@ -427,30 +476,274 @@ def heatmap_hyperparameters_traces(df: pd.DataFrame, output_dir: Path = Path("pl
         if ax_idx == 0:
             ax.set_ylabel("gamma (trace accumulation gain)", fontsize=10)
 
-    # Shared colorbar anchored to the right of the three subplots
-    cbar = fig.colorbar(im, ax=axs, shrink=0.88, pad=0.02)
-    cbar.set_label(f"Macro-mAP (Baseline = {baseline_map:.4f})", fontsize=10)
+    if im is not None:
+        # Shared colorbar anchored to the right of the three subplots
+        cbar = fig.colorbar(im, ax=axs, shrink=0.88, pad=0.02)
+        cbar.set_label(f"Macro-mAP (Baseline = {baseline_map:.4f})", fontsize=10)
 
+    stage_tag = "Post-Softmax" if traces_after_softmax else "Pre-Softmax (Logits)"
     fig.suptitle(
-        "Hyperparameter Sensitivity (α × γ): Patch-Level Eligibility Traces",
+        f"Hyperparameter Sensitivity (α × γ): Patch-Level Traces [{stage_tag}, K={kernel_size}x{kernel_size}]",
         fontsize=14,
         fontweight="bold",
     )
 
-    save_path = os.path.join(output_dir, "heatmap_hyperparameters_patch_models.png")
+    suffix = "" if (traces_after_softmax and kernel_size == 1) else f"_{'post' if traces_after_softmax else 'logits'}_k{kernel_size}"
+
+    save_path = os.path.join(output_dir, f"heatmap_hyperparameters_patch_models{suffix}.png")
     plt.savefig(save_path, dpi=200)
     plt.close(fig)
 
-import json
-import os
-from pathlib import Path
-import subprocess
-import sys
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-import yaml
+def plot_logits_vs_softmax(df: pd.DataFrame, output_dir: Path = Path("plots")) -> None:
+    """Compare Pos-Sfotmax traces vs Pre-Softmax (Logits) traces for 1x1 kernel only"""
+    patch_1x1 = df[df["family"].str.startswith("patch_") & (df["kernel_size"] == 1)]
 
+    if patch_1x1.empty:
+        print("[INFO] Skipping plot_logits_vs_softmax: no 1x1 patch runs found.")
+        return
+
+    baseline_map = df[df["family"] == "baseline"]["ap"].mean()
+
+    run_summary = (
+        patch_1x1
+        .groupby(["run_dir", "family", "traces_after_softmax", "label"], as_index=False)
+        .agg(mAP=("ap", "mean"))
+    )
+
+    preferred = ["patch_linear", "patch_quadratic", "patch_cosine_similarity"]
+    present = list(run_summary["family"].unique())
+    families = [f for f in preferred if f in present] + sorted(f for f in present if f not in preferred)
+
+    def _family_stats(is_post: bool):
+        means, stds, bests, best_labels = [], [], [], []
+        for fam in families:
+            sub = run_summary[(run_summary["family"] == fam) & (run_summary["traces_after_softmax"] == is_post)]
+            if sub.empty:
+                means.append(np.nan)
+                stds.append(0.0)
+                bests.append(np.nan)
+                best_labels.append("")
+                continue
+            means.append(sub["mAP"].mean())
+            # ddof = 0 it means "population standard deviation" --> it divides by N
+            stds.append(sub["mAP"].std(ddof=0) if len(sub) > 1 else 0.0)
+            best_row = sub.loc[sub["mAP"].idxmax()]
+            bests.append(best_row["mAP"])
+            short_lbl = (
+                str(best_row["label"])
+                .replace(f"{fam} ", "")
+                .replace(" [logits]", "")
+                .replace(") [", ")\n[")
+                .strip()
+            )
+            best_labels.append(short_lbl)
+        return np.array(means), np.array(stds), np.array(bests), best_labels
+
+    log_mean, log_std, log_best, log_lbls = _family_stats(is_post=False)
+    post_mean, post_std, post_best, post_lbls = _family_stats(is_post=True)
+
+    fig, ax = plt.subplots(figsize=(12, 6.5))
+    x = np.arange(len(families))
+    width = 0.36
+
+    ax.bar(
+        x - width / 2, log_mean, width, yerr=log_std, capsize=5,
+        error_kw={"elinewidth": 1.4, "ecolor": "#4C1D95"},
+        label="Pre-Softmax (raw logits) — Mean ± Std", color="#7C3AED", alpha=0.88,
+    )
+    ax.bar(
+        x + width / 2, post_mean, width, yerr=post_std, capsize=5,
+        error_kw={"elinewidth": 1.4, "ecolor": "#1E3A8A"},
+        label="Post-Softmax (probabilities) — Mean ± Std", color="#2563EB", alpha=0.88,
+    )
+
+    ax.scatter(
+        x - width / 2, log_best, marker="D", s=55,
+        color="#F59E0B", edgecolor="black", zorder=5, label="Best run (hyperparams)"
+    )
+    ax.scatter(
+        x + width / 2, post_best, marker="D", s=55,
+        color="#F59E0B", edgecolor="black", zorder=5
+    )
+
+    all_low = np.concatenate([log_mean - log_std, post_mean - post_std, [baseline_map]])
+    all_high = np.concatenate([log_best, post_best, log_mean + log_std, post_mean + post_std, [baseline_map]])
+    y_span = max(np.nanmax(all_high) - np.nanmin(all_low), 0.01)
+    y_min = np.nanmin(all_low) - 0.15 * y_span
+    y_max = np.nanmax(all_high) + 0.32 * y_span
+    text_offset = 0.04 * y_span
+
+    # Etichetta best (valore + iperparametri) sopra ogni barra e μ/σ in basso dentro la barra
+    for xs, means, stds, bests, lbls, txt_color in [
+        (x - width / 2, log_mean, log_std, log_best, log_lbls, "#4C1D95"),
+        (x + width / 2, post_mean, post_std, post_best, post_lbls, "#1E3A8A"),
+    ]:
+        for xi, m, s, b, lbl in zip(xs, means, stds, bests, lbls):
+            if np.isnan(b):
+                continue
+            top_y = max(b, m + s)
+            ax.text(
+                xi, top_y + text_offset, f"{b:.4f}\n{lbl}",
+                ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=txt_color,
+            )
+            ax.text(
+                xi, y_min + 0.03 * y_span, f"μ={m:.4f}\nσ={s:.4f}",
+                ha="center", va="bottom", fontsize=7.2, fontweight="bold", color="white",
+            )
+
+    ax.axhline(baseline_map, color="crimson", linestyle="--", linewidth=1.4, label=f"Baseline ({baseline_map:.4f})")
+
+    ax.set_ylim(y_min, y_max)
+    ax.set_xticks(x, labels=[f.replace("patch_", "Patch ").replace("_", " ").title() for f in families], fontsize=10, fontweight="bold")
+    ax.set_ylabel("Macro-mAP", fontsize=10.5)
+    ax.set_title("Localization Accuracy (Macro-mAP): Mean ± Std across Sweep and Best Model", fontsize=11.5, fontweight="bold")
+    ax.grid(axis="y", linestyle=":", alpha=0.5)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.10), ncol=2, fontsize=8.5, frameon=True)
+
+    fig.suptitle("Post-Softmax vs. Pre-Softmax (Logits) Eligibility Traces (1×1 Kernel)", fontsize=13.5, fontweight="bold")
+    os.makedirs(output_dir, exist_ok=True)
+    save_path = os.path.join(output_dir, "ablation_logits_vs_softmax.png")
+    plt.savefig(save_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_spatial_kernel_ablation(df: pd.DataFrame, output_dir: Path = Path("plots")) -> None:
+    """Analyze spatial diffusion kernel (3x3 vs 5x5, Gaussian vs Exponential) across beta values."""
+    filtered_df = df[df["family"].str.startswith("patch_") & (df["traces_after_softmax"] == True)]
+    kernel_runs = filtered_df[(filtered_df["kernel_size"] > 1)]
+    kernel_1x1 = filtered_df[(filtered_df)["kernel_size"] == 1]
+
+    if kernel_runs.empty:
+        print("[INFO] Skipping plot_spatial_kernel_ablation: no `kernel_size > 1` runs found yet.")
+        return
+
+    if not kernel_1x1.empty:
+        best_1x1_row = (
+            kernel_1x1
+            .groupby(["run_dir", "label"], as_index=False)["ap"]
+            .mean()
+            .sort_values("ap", ascending=False)
+            .iloc[0]
+        )
+        label_best_model_1x1 = best_1x1_row["label"]
+        map_best_model_1x1 = best_1x1_row["ap"]
+        ref_1x1_df = kernel_1x1[kernel_1x1["run_dir"] == best_1x1_row["run_dir"]]
+    else:
+        label_best_model_1x1 = ""
+        map_best_model_1x1 = np.nan
+        ref_1x1_df = pd.DataFrame()
+
+    baseline_map = df[df["family"] == "baseline"]["ap"].mean()
+
+    preferred = ["patch_linear", "patch_quadratic", "patch_cosine_similarity"]
+    present = list(kernel_runs["family"].unique())
+    families = [f for f in preferred if f in present] + sorted(f for f in present if f not in preferred)
+
+    graphs_to_be_plot = len(families) + 1
+    COLS = 2
+    ROWS = (graphs_to_be_plot + COLS - 1) // COLS
+
+    # Subplot 1: Macro-mAP vs beta for each (kernel_size, kernel_type)
+    styles = {
+        (3, "gaussian"): ("#2563EB", "o", "-"),
+        (3, "exponential"): ("#0D9488", "s", "--"),
+        (5, "gaussian"): ("#7C3AED", "^", "-"),
+        (5, "exponential"): ("#F59E0B", "D", "--"),
+    }
+
+    df_summaries = []
+    fig, axs = plt.subplots(ROWS, COLS, figsize=(16, 5.2 * ROWS), constrained_layout=True)
+    axs_flat = np.atleast_1d(axs).flatten()
+    
+    for ax_i, fam in enumerate(families):
+        ax = axs_flat[ax_i]
+        run_summary = (
+            kernel_runs[kernel_runs["family"] == fam]
+            .groupby(
+                ["run_dir", "family", "traces_after_softmax", "alpha", "gamma", "kernel_size", "kernel_type", "beta"],
+                as_index=False,
+            )["ap"]
+            .mean()
+        )
+        fam_best = run_summary.sort_values(["ap", "kernel_size"], ascending=[False, True]).iloc[0]
+        run_summary = run_summary[
+            np.isclose(run_summary["alpha"], fam_best["alpha"])
+            & np.isclose(run_summary["gamma"], fam_best["gamma"])
+        ]
+        df_summaries.append(run_summary)
+
+        ref_row = run_summary.iloc[0]
+
+        for (k_size, k_type), grp in run_summary.groupby(["kernel_size", "kernel_type"]):
+            grp_sorted = grp.groupby("beta", as_index=False)["ap"].max().sort_values("beta")
+            color, marker, linestyle = styles.get((k_size, k_type) , ("#4B5563", "o", "-"))
+            ax.plot(
+                grp_sorted["beta"],
+                grp_sorted["ap"],
+                label=f"K={k_size}x{k_size} ({k_type})",
+                color=color,
+                marker=marker,
+                linestyle=linestyle,
+                linewidth=2.0,
+                markersize=6,
+            )
+
+        if not np.isnan(map_best_model_1x1):
+            ax.axhline(
+                map_best_model_1x1,
+                color="black",
+                linestyle=":",
+                linewidth=1.3,
+                label=f"Best 1x1 ({label_best_model_1x1}): {map_best_model_1x1:.4f}",
+            )
+        ax.axhline(baseline_map, color="crimson", linestyle=":", linewidth=1.3, label=f"Baseline ({baseline_map:.4f})")
+
+        ax.set_xlabel("beta (spatial diffusion spread)", fontsize=10)
+        ax.set_ylabel("Macro-mAP", fontsize=10)
+        ax.set_title(
+            f"Spatial Kernel Sensitivity ({ref_row['family']}, α={ref_row['alpha']:g}, γ={ref_row['gamma']:g})",
+            fontsize=11,
+            fontweight="bold",
+        )
+        ax.grid(True, linestyle=":", alpha=0.5)
+        ax.legend(loc="best", fontsize=8.5)
+
+    # Subplot 2: Per-class ΔAP of Best Spatial Kernel vs 1x1 Trace Reference
+    ax_bar = axs_flat[len(families)]
+    for unused_ax in axs_flat[len(families) + 1:]:
+        unused_ax.axis("off")
+
+    all_summary = pd.concat(df_summaries, ignore_index=True)
+    best_kernel_row = all_summary.sort_values(["ap", "kernel_size"], ascending=[False, True]).iloc[0]
+    best_kernel_df = df[df["run_dir"] == best_kernel_row["run_dir"]][["class_name", "ap"]].rename(columns={"ap": "ap_kernel"})
+
+    if not ref_1x1_df.empty:
+        ref_class_df = ref_1x1_df.groupby("class_name", as_index=False)["ap"].mean().rename(columns={"ap": "ap_1x1"})
+        comp_df = best_kernel_df.merge(ref_class_df, on="class_name", how="inner")
+        comp_df["delta_vs_1x1"] = comp_df["ap_kernel"] - comp_df["ap_1x1"]
+        comp_df = comp_df.sort_values("delta_vs_1x1", ascending=True)
+
+        colors = ["seagreen" if val >= 0 else "crimson" for val in comp_df["delta_vs_1x1"]]
+        bars = ax_bar.barh(comp_df["class_name"], comp_df["delta_vs_1x1"], color=colors)
+        ax_bar.axvline(0.0, color="black", linestyle="--", linewidth=1.0)
+        ax_bar.bar_label(bars, fmt="%+.4f", padding=4, fontsize=8)
+        max_abs = max(comp_df["delta_vs_1x1"].abs().max() * 1.3, 0.005)
+        ax_bar.set_xlim(-max_abs, max_abs)
+        ax_bar.set_xlabel("ΔAP (Best Spatial Kernel − 1x1 Trace)")
+        ax_bar.set_title(
+            f"Per-Class Impact ({best_kernel_row['family']}): K={int(best_kernel_row['kernel_size'])}x{int(best_kernel_row['kernel_size'])} "
+            f"{best_kernel_row['kernel_type']} (β={best_kernel_row['beta']:g}) vs 1x1",
+            fontsize=11,
+            fontweight="bold",
+        )
+        ax_bar.grid(axis="x", linestyle=":", alpha=0.5)
+    else:
+        ax_bar.axis("off")
+
+    fig.suptitle("Spatial Eligibility Trace Diffusion Ablation", fontsize=14, fontweight="bold")
+    save_path = os.path.join(output_dir, "ablation_spatial_kernel.png")
+    plt.savefig(save_path, dpi=200)
+    plt.close(fig)
 
 def ensure_temporal_debug_jsons(
     df: pd.DataFrame,
@@ -496,9 +789,14 @@ def ensure_temporal_debug_jsons(
 
         target_dir = debug_root_dir / fam
         debug_json_path = target_dir / "clip_trace_debug.json"
+        label_marker_path = target_dir / "winning_model_label.txt"
 
-        # Cache check: if the JSON is already on disk, do NOT run evals/ego4d_sam3.py
-        if debug_json_path.exists():
+        # Cache hit ONLY if both JSON exists and it belongs to the exact current winning label
+        if (
+            debug_json_path.exists()
+            and label_marker_path.exists()
+            and label_marker_path.read_text(encoding="utf-8").strip() == best_label
+        ):
             print(f"[CACHE HIT] Skipping '{fam}' ({best_label}) -> found {debug_json_path}")
             resolved_jsons[fam] = (best_label, debug_json_path)
             continue
@@ -526,9 +824,13 @@ def ensure_temporal_debug_jsons(
         if traces_cfg.get("with_traces", False):
             cmd.extend([
                 f"traces.is_traces_at_patch_level={traces_cfg.get('is_traces_at_patch_level', True)}",
+                f"++traces.traces_after_softmax={traces_cfg.get('traces_after_softmax', True)}",
                 f"traces.decay_traces={traces_cfg['decay_traces']}",
                 f"traces.alpha_traces={traces_cfg['alpha_traces']}",
                 f"traces.gamma_traces={traces_cfg['gamma_traces']}",
+                f"++traces.kernel_size_traces={traces_cfg.get('kernel_size_traces', 1)}",
+                f"++traces.kernel_type_traces={traces_cfg.get('kernel_type_traces', 'gaussian')}",
+                f"++traces.beta_traces={traces_cfg.get('beta_traces', 0.0)}",
             ])
             if traces_cfg.get("size_sliding_window_past_embeddings") is not None:
                 cmd.append(
@@ -548,6 +850,7 @@ def ensure_temporal_debug_jsons(
 
         print(f"[RUNNING] Generating temporal debug JSON for '{fam}' ({best_label})...")
         subprocess.run(cmd, env=env, check=True)
+        label_marker_path.write_text(best_label, encoding="utf-8")
 
         resolved_jsons[fam] = (best_label, debug_json_path)
 
@@ -690,8 +993,47 @@ if __name__ == "__main__":
     os.makedirs(PLOT_ROOT_PATH, exist_ok=True)
 
     df = load_results_df(from_output_root_path=OUTPUT_ROOT_PATH)
+    df["variant"] = np.where(
+        df["family"] == "baseline",
+        "baseline",
+        np.where(df["traces_after_softmax"] == True, "post", "logits_old"),
+    )
+    
+    if SCALED_LOGITS_DIR.exists() and RUN_SCALED:
+        df_scaled = load_results_df(from_output_root_path=SCALED_LOGITS_DIR)
+        df_scaled["variant"] = "logits_scaled"
+        df_scaled["run_dir"] = "logits_scaled/" + df_scaled["run_dir"].astype(str)
+        df_scaled["label"] = df_scaled["label"].apply(
+            lambda s: str(s).replace("[logits]", "[logits-thr]")
+            if "[logits]" in str(s) else f"{s} [logits-thr]"
+        )
+        
+        scaled_plot_dir = Path("plots/logits_scaled")
+        os.makedirs(scaled_plot_dir, exist_ok=True)
+        df_scaled_with_base = pd.concat(
+            [df[df["family"] == "baseline"], df_scaled],
+            ignore_index=True,
+        )
+        heatmap_hyperparameters_traces(
+            df_scaled_with_base,
+            output_dir=scaled_plot_dir,
+            traces_after_softmax=False,
+            kernel_size=1,
+        )
 
-    families = ["patch_linear", "patch_quadratic", "patch_cosine_similarity", "frame_linear", "frame_quadratic", "frame_cosine_similarity"]
+        df_scaled_vs_post = pd.concat(
+            [df[df["variant"].isin(["baseline", "post"])], df_scaled],
+            ignore_index=True,
+        )
+        plot_logits_vs_softmax(df=df_scaled_vs_post, output_dir=scaled_plot_dir)
+    # families = [
+    #     "patch_linear",
+    #     "patch_quadratic",
+    #     "patch_cosine_similarity",
+    #     "frame_linear",
+    #     "frame_quadratic",
+    #     "frame_cosine_similarity"
+    # ]
     # for fam in families:
     #     global_mAP_by_family(df=df, output_dir=PLOT_ROOT_PATH, family=fam)
 
@@ -699,14 +1041,15 @@ if __name__ == "__main__":
     # global_deltaAP(df=df, output_dir=PLOT_ROOT_PATH, margin_top=5)
 
     # per_class_delta_ap(df=df, output_dir=PLOT_ROOT_PATH)
-
     # bar_chart_dynamic_objects_vs_static(df=df, output_dir=PLOT_ROOT_PATH)
 
-    # heatmap_hyperparameters_traces(df=df, output_dir=PLOT_ROOT_PATH)
+    # heatmap_hyperparameters_traces(df=df, output_dir=PLOT_ROOT_PATH, traces_after_softmax=True, kernel_size=1)
+    # plot_logits_vs_softmax(df=df, output_dir=PLOT_ROOT_PATH)
+    plot_spatial_kernel_ablation(df=df, output_dir=PLOT_ROOT_PATH)
 
-    temporal_ap_curve_of_objects(
-        df=df,
-        output_dir=PLOT_ROOT_PATH,
-        debug_root_dir=Path("temporal_debug_best_models"),
-        objects_to_track=["hand", "phone","bag"],
-    )
+    # temporal_ap_curve_of_objects(
+    #     df=df,
+    #     output_dir=PLOT_ROOT_PATH,
+    #     debug_root_dir=Path("temporal_debug_best_models"),
+    #     objects_to_track=["hand", "phone","bag"],
+    # )

@@ -114,7 +114,7 @@ class SpatialTraceKernel(nn.Module):
         if kernel_size == 1 or beta == 0.0:
             weights = (dist_sq == 0).float()
         elif k_type == "exponential":
-            weights = torch.where(dist_sq == 0, torch.ones_like(dist_sq,), torch.sqrt(dist_sq) ** beta)
+            weights = beta ** torch.sqrt(dist_sq)
         else:
             weights = torch.exp(-dist_sq / (2.0 * (beta**2)))
 
@@ -123,9 +123,9 @@ class SpatialTraceKernel(nn.Module):
 
         # At this point 'weights' has shape [K,K] containing the weights
         # We reshape it as [1,1,K,K] and register it as a buffer, so PyTorch will put it in GPU when indicated
-        self.register_buffer("kernel", weights.view(1,1,kernel_size, kernel_size))
+        self.register_buffer("kernel", weights.view(1,1,kernel_size, kernel_size), persistent=False)
 
-    def forwad(self, traces: torch.Tensor, patch_grid_hw: tuple[int, int] | None = None) -> torch.Tensor:
+    def forward(self, traces: torch.Tensor, patch_grid_hw: tuple[int, int] | None = None) -> torch.Tensor:
         """Apply spatial diffusion to `traces` of shape `[B, P, num_concepts]`."""
         if self.kernel_size == 1 or self.beta == 0.0:
             return traces
@@ -145,7 +145,7 @@ class SpatialTraceKernel(nn.Module):
         x = traces.view(batch_size, grid_h, grid_w, num_concepts).permute(0, 3, 1, 2).contiguous()
 
         # Depthwise 2D convolution: each concept channel diffuses independently across space
-        weight = self.kernel.expand(num_concepts, 1, self.kernel_size, self.kernel_size)
+        weight = self.kernel.to(dtype=x.dtype).expand(num_concepts, 1, self.kernel_size, self.kernel_size)
         x_diffused = F.conv2d(x, weight, padding=self.kernel_size // 2, groups=num_concepts)
 
         # [B, C, H, W] -> [B, P, C]
@@ -361,9 +361,9 @@ class Grace(InterpretableCLIP):
         # used to reconstruct the visual features.
         self.concepts_proj = self._build_reconstruction_projection(self.proj_type, self.features_size)
 
+        self.spatial_kernel = None
         if self.with_traces:
             self.reset_temporal_state()
-            self.spatial_kernel = None
             if self.is_traces_at_patch_level:
                 self.spatial_kernel = SpatialTraceKernel(
                     kernel_size=kernel_size_traces,
@@ -371,6 +371,8 @@ class Grace(InterpretableCLIP):
                     beta=beta_traces,
                     normalize=True,
                 )
+            elif kernel_size_traces > 1:
+                raise ValueError("`kernel_size_traces > 1` is only supported when `is_traces_at_patch_level=True`.")
 
     def reset_temporal_state(self) -> None:
         """Reset temporal state"""
@@ -680,7 +682,7 @@ class Grace(InterpretableCLIP):
                         # Sliding window buffer of past visual embeddings: [B, N, W, features_size] (initially W = 1)
                         self.past_embeddings = self._aggregate_granularity(feat_t).unsqueeze(2)
 
-                if self.is_traces_at_patch_level and self.counter_frames > 0:
+                if self.is_traces_at_patch_level and  self.spatial_kernel is not None and self.counter_frames > 0:
                     self.traces = self.spatial_kernel(self.traces, patch_grid_hw=patch_grid_hw)
 
                 self.counter_frames += 1
@@ -699,7 +701,8 @@ class Grace(InterpretableCLIP):
                     rec_weights, rec_features = self._reconstruct(updated_logits)
                     
                     # Clamp at 0 when updating the trace buffer so negative cosine similarities do not drift
-                    trace_source = torch.clamp(updated_logits, min=0.0)
+                    # trace_source = torch.clamp(updated_logits, min=0.0)
+                    trace_source = torch.clamp(updated_logits - self.threshold, min=0.0)
 
 
                 if self.decay_traces == "cosine_similarity":
