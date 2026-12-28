@@ -28,8 +28,17 @@ soft_gating: True
 # Eligibility Traces (disabled by default)
 with_traces: False
 is_traces_at_patch_level: False
+traces_after_softmax: True
 alpha_traces: 0.5
 gamma_traces: 0.8
 decay_traces: linear # linear, quadratic, cosine_similarity
 size_sliding_window_past_embeddings: 5
 fill_past_embeddings_every: 2
+with_kernel: False
+kernel_size_traces: 1
+kernel_type_traces: gaussian # gaussian, exponential
+beta_traces: 0.0
+with_cross_attention: False
+cross_attn_mode: local # full, local
+cross_attn_window_size: 3
+cross_attn_temperature: 0.05

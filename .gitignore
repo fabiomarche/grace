@@ -32,3 +32,8 @@ experiments.sh
 
 plots/
 temporal_debug_best_models/
+
+outputs_cross_attention
+outputs_logits_scaled
+plots_phase1_post_softmax_1x1
+*.sh
