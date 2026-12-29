@@ -151,6 +151,164 @@ class SpatialTraceKernel(nn.Module):
         # [B, C, H, W] -> [B, P, C]
         return x_diffused.permute(0, 2, 3, 1).reshape(batch_size, num_patches, num_concepts)
 
+class CrossAttentionHeadParameterFree(nn.Module):
+    """
+    Given a frame of P patches, and let embedding size D, we can describe the current frame f_t as a tensor of shape [P,D].
+    The idea is to instantiate parameter-free cross-attention head over patch-level eligibility traces.
+
+    - Q: visual embeddings of current frame `t`    -> [B, P, D]
+    - K: visual embeddings of previous frame `t-1` -> [B, P, D]
+    - V: eligibility traces `self.traces`          -> [B, P, num_concepts]
+
+    Modes:
+    - 'full':  each patch attends over all P patches of frame `t-1` ([B, P, P]).
+    - 'local': each patch attends only over a `window_size x window_size`
+               neighborhood centered at its grid position ([B, P, K^2]).
+    
+    By doing this we're preserving the temporal manner by comparing f_t and f_t-1, but we're also somewhat
+    preserving the whole history of the traces.
+
+    L2 normalization is mandatory!
+    """
+    def __init__(
+        self,
+        mode: Literal["full", "local"] = "local",
+        window_size: int = 3,
+        temperature: float = 0.05,
+    ):
+        super().__init__()
+        if mode not in ("full", "local"):
+            raise ValueError(f"mode must be 'full' or 'local', got {mode}.")
+        if mode == "local" and (window_size < 1 or window_size % 2 == 0):
+            raise ValueError(f"window_size must be a positive odd integer, got {window_size}.")
+        if temperature <= 0:
+            raise ValueError(f"temperature must be positive, got {temperature}.")
+        
+        self.mode = mode
+        self.window_size = window_size
+        self.temperature = temperature
+
+    @staticmethod
+    def _resolve_grid(num_patches: int, patch_grid_hw: tuple[int, int] | None) -> tuple[int, int]:
+        if patch_grid_hw is None:
+            side = math.isqrt(num_patches)
+            if side * side != num_patches:
+                raise ValueError(
+                    f"Cannot infer square grid from num_patches={num_patches}; pass `patch_grid_hw=(H, W)` explicitly."
+                )
+            return side, side
+        grid_h, grid_w = patch_grid_hw
+        if grid_h * grid_w != num_patches:
+            raise ValueError(f"`patch_grid_hw={patch_grid_hw}` does not match `num_patches={num_patches}`.")
+        return grid_h, grid_w
+
+    def forward(
+        self,
+        curr_frame: torch.Tensor,
+        previous_frame: torch.Tensor,
+        traces:torch.Tensor,
+        patch_grid_hw: tuple[int, int] | None = None, 
+    ) -> torch.Tensor:
+        """
+        curr_frame = [B,P,D] <-- Q
+        previous_frame = [B,P,D] <-- K
+        traces = [B,P,num_concepts] <-- V
+
+        attention_matrix = softmax(1/t * Q_norm @ K_norm.T)
+        """
+
+        assert curr_frame.shape == previous_frame.shape, f"Something went wrong while comparing the shape of the current frame and the previous one. Current frame shape: {curr_frame.shape} | Previous frame shape: {previous_frame.shape}"
+        assert curr_frame.shape[:2] == traces.shape[:2], f"Batch/patch mismatch between curr_frame {curr_frame.shape[:2]} and traces {traces.shape[:2]}"
+
+        batch_size, num_patches, feature_size = curr_frame.shape
+        num_concepts = traces.shape[-1]
+
+        normalized_Q = nn.functional.normalize(curr_frame, p=2.0, dim=-1) # [B, P, D]
+        normalized_K = nn.functional.normalize(previous_frame, p=2.0, dim=-1) # [B, P, D]
+
+        if self.mode == "full":
+            # k_transposed = normalized_K.T = [B,D,P]
+            k_transposed = normalized_K.permute(0, 2, 1)
+            matching_matrix = (1 / self.temperature) * (normalized_Q @ k_transposed)
+
+            # [B,P,P]
+            attention_matrix = nn.functional.softmax(matching_matrix, dim=-1)
+            return attention_matrix @ traces # [B, P, num_concepts]
+
+        if self.window_size == 1:
+            return traces
+        
+
+        # From here it starts the local cross attention head
+        grid_h, grid_w = self._resolve_grid(num_patches=num_patches, patch_grid_hw=patch_grid_hw)
+        radius = self.window_size // 2
+        w_area = self.window_size * self.window_size
+
+        # [B, P, D] --> [B, D, H, W], where H*W = P
+        k_2d = normalized_K.view(batch_size, grid_h, grid_w, feature_size).permute(0,3,1,2).contiguous()
+
+        # First of all, .unfold always requires a 4 dimensions tensor: [BATCH SIZE, CHANNELS, HEIGHT, WIDTH] and it applies the sliding kernel on the 
+        # last two dimensions only.
+        # Then as a kernel, it gets the values inside of it and it stacks them vertically.
+        # Example with a kernel 2x2:
+        # [1, 2, 3]
+        # [4, 5, 6]
+        # [7, 8, 9]
+        #
+        # The first patch is given by: [[1,2],[4,5]] --> we stack vertically [1,2,4,5]
+        # Same for the other patches:
+        # second patch: [2,3,5,6]
+        # third patch: [4,5,7,8]
+        # fourth patch: [5,6,8,9]
+
+        # Therefore the output of unfold will always be: [B, C * kH * kW, L], where L is the number of patches found by the kernel. Here is the case of squared kernel,
+        # i.e:
+        #   W + 2padding - k
+        # (------------------- + 1) ^2
+        #         stride
+
+        # In our case we're applying unfold on [B,D,H,W] --> [B, D * kH * kW, L]
+        # Then we reshape it as [B, D, K^2, P]
+        # Finally obtaining [B, P, K^2, D]
+        k_neighbors = (
+            nn.functional.unfold(k_2d, kernel_size=self.window_size, padding=radius)
+            .view(batch_size, feature_size, w_area, num_patches)
+            .permute(0,3,2,1)
+        )
+
+        # [B, P, num_concepts] --> [B, H, W, num_concepts] --> [B, num_concepts, H, W]
+        v_2d = traces.view(batch_size, grid_h, grid_w, num_concepts).permute(0, 3, 1, 2).contiguous()
+        
+        # [B, P, K^2, num_concepts]
+        v_neighbors = (
+            F.unfold(v_2d, kernel_size=self.window_size, padding=radius)
+            .view(batch_size, num_concepts, w_area, num_patches)
+            .permute(0, 3, 2, 1)
+        )
+
+        # normalized_Q.unsqueeze(2): [B, P, D] --> [B, P, 1, D]
+        # [B, P, 1, D] * [B, P, K^2, D] --> [B, P, K^2, D]
+        # sum(dim=-1) --> [B, P, K^2]
+        matching = (normalized_Q.unsqueeze(2) * k_neighbors).sum(dim=-1) / self.temperature
+
+        # This grid represents the patches coming from the image
+        ones_grid = torch.ones((1,1, grid_h, grid_w), device=curr_frame.device, dtype=torch.float32)
+        
+        # Here we are creating a boolean mask starting from the grid just mentioned.
+        # The goal here is to avoid the patches out of broders being considered in the softmax
+        valid_neighbors = (
+            F.unfold(ones_grid, kernel_size=self.window_size, padding=radius)
+            .view(1, w_area, num_patches)
+            .permute(0, 2, 1)
+            > 0.5
+        ) #[1, P, K^2]
+
+        # Here we put -inf inside everything that is not in the area just mentioned, so they won't influence the softmax
+        matching = matching.masked_fill(~valid_neighbors, -float("inf"))
+        attention = F.softmax(matching, dim=-1)  # [B, P, K^2]
+
+        # [B, P, 1, K^2] @ [B, P, K^2, C] --> [B, P, 1, C] --> [B, P, C]
+        return (attention.unsqueeze(2) @ v_neighbors).squeeze(2)
 
 class Grace(InterpretableCLIP):
     """Interpretable CLIP-like model with a concepts bottleneck and contrastive-based disentanglement."""
@@ -188,9 +346,14 @@ class Grace(InterpretableCLIP):
         decay_traces: Literal["linear", "quadratic", "cosine_similarity"] = "linear",
         size_sliding_window_past_embeddings: int | None = None,
         fill_past_embeddings_every: int | None = None,
+        with_kernel: bool = False,       
         kernel_size_traces: int = 1,
         kernel_type_traces: Literal["gaussian", "exponential"] = "gaussian",
         beta_traces: float = 0.0,
+        with_cross_attention: bool = False,
+        cross_attn_mode: Literal["full", "local"] = "local",
+        cross_attn_window_size: int = 3,
+        cross_attn_temperature: float = 0.05,
         **kwargs,
     ) -> None:
         """GRACE: a concepts bottleneck that decomposes visual embeddings into weighted text concepts.
@@ -339,7 +502,7 @@ class Grace(InterpretableCLIP):
         logger.info("Flags: symm_jsd=%s, gram_regularization=%s, center_before_activations=%s", self.symm_jsd, self.gram_regularization, self.center_before_activations)
         if self.with_traces:
             logger.info(
-                "Eligibility traces: with_traces=%s, is_traces_at_patch_level=%s, traces_after_softmax=%s, alpha_traces=%s, gamma_traces=%s, decay_traces=%s, size_sliding_window_past_embeddings=%s, fill_past_embeddings_every=%s, kernel_size_traces=%d, kernel_type_traces=%s, beta_traces=%f",
+                "Eligibility traces: with_traces=%s, is_traces_at_patch_level=%s, traces_after_softmax=%s, alpha_traces=%s, gamma_traces=%s, decay_traces=%s, size_sliding_window_past_embeddings=%s, fill_past_embeddings_every=%s, with_kernel=%s, kernel_size_traces=%d, kernel_type_traces=%s, beta_traces=%f, with_cross_attention=%s, cross_attention_mode=%s, cross_attention_window_size=%d, temperature_cross_attention=%f",
                 self.with_traces,
                 self.is_traces_at_patch_level,
                 self.traces_after_softmax,
@@ -348,9 +511,14 @@ class Grace(InterpretableCLIP):
                 self.decay_traces,
                 self.size_sliding_window_past_embeddings,
                 self.fill_past_embeddings_every,
+                with_kernel,
                 kernel_size_traces,
                 kernel_type_traces,
-                beta_traces
+                beta_traces,
+                with_cross_attention,
+                cross_attn_mode,
+                cross_attn_window_size,
+                cross_attn_temperature,
             )
         if kwargs:
             logger.info("Additional (unrecognized) keyword arguments: %s", kwargs)
@@ -362,17 +530,28 @@ class Grace(InterpretableCLIP):
         self.concepts_proj = self._build_reconstruction_projection(self.proj_type, self.features_size)
 
         self.spatial_kernel = None
+        self.cross_attention_head = None
         if self.with_traces:
             self.reset_temporal_state()
             if self.is_traces_at_patch_level:
-                self.spatial_kernel = SpatialTraceKernel(
-                    kernel_size=kernel_size_traces,
-                    k_type=kernel_type_traces,
-                    beta=beta_traces,
-                    normalize=True,
-                )
-            elif kernel_size_traces > 1:
+                if with_kernel:
+                    self.spatial_kernel = SpatialTraceKernel(
+                        kernel_size=kernel_size_traces,
+                        k_type=kernel_type_traces,
+                        beta=beta_traces,
+                        normalize=True,
+                    )
+
+                if with_cross_attention:
+                    self.cross_attention_head = CrossAttentionHeadParameterFree(
+                        mode=cross_attn_mode,
+                        window_size=cross_attn_window_size,
+                        temperature=cross_attn_temperature,
+                    )
+            elif kernel_size_traces > 1 and with_kernel:
                 raise ValueError("`kernel_size_traces > 1` is only supported when `is_traces_at_patch_level=True`.")
+            elif with_cross_attention:
+                raise ValueError("The cross attention head can be enabled only if the traces are at patch level")
 
     def reset_temporal_state(self) -> None:
         """Reset temporal state"""
@@ -628,7 +807,8 @@ class Grace(InterpretableCLIP):
             Optional callback `on_step(t, rec_features, rec_weights)` invoked at every timestep `t`
             directly on GPU (e.g., to compute per-frame APs on the fly without storing full videos).
         patch_grid_hw: tuple
-            Useful for understaing the size of the grid. (Needed inside the kernel functionalities)
+            Patch grid height and width `(H, W)` with `H * W == P`. Required for non-square grids
+            when using `SpatialTraceKernel` or local `CrossAttentionHeadParameterFree`.
         
         Returns
         -------
@@ -659,6 +839,7 @@ class Grace(InterpretableCLIP):
             else None
         )
 
+        prev_feat_t = None
         for t in range(num_frames):
             # Cast the current frame embeddings to float32 (`[B, P, D]`) so GRACE's linear
             # projections and trace updates run at full precision even if extracted in bfloat16.
@@ -676,17 +857,35 @@ class Grace(InterpretableCLIP):
                 # Note on spatial granularity `N` returned by `_aggregate_granularity`:
                 #   - If `is_traces_at_patch_level=True`  -> N = P (one trace vector per patch: [B, P, num_concepts])
                 #   - If `is_traces_at_patch_level=False` -> N = 1 (one global trace per frame: [B, 1, num_concepts])
+
+                # initialize temporal state on the first frame ( t = 0 )
                 if self.traces is None:
                     self.traces = torch.zeros_like(self._aggregate_granularity(raw_logits))  # [B, N, num_concepts]
                     if self.decay_traces == "cosine_similarity":
                         # Sliding window buffer of past visual embeddings: [B, N, W, features_size] (initially W = 1)
                         self.past_embeddings = self._aggregate_granularity(feat_t).unsqueeze(2)
 
-                if self.is_traces_at_patch_level and  self.spatial_kernel is not None and self.counter_frames > 0:
-                    self.traces = self.spatial_kernel(self.traces, patch_grid_hw=patch_grid_hw)
+                # saving the unperturbed state before diffusion/warping so padded clips can restore it
+                old_traces = self.traces
+                step_traces = old_traces
 
+                # for t > 0, propagate/warp traces from t-1 to t
+                if self.is_traces_at_patch_level and self.counter_frames > 0:
+                    if self.spatial_kernel is not None: 
+                        step_traces = self.spatial_kernel(step_traces, patch_grid_hw=patch_grid_hw)
+                    if self.cross_attention_head is not None and prev_feat_t is not None:
+                        step_traces = self.cross_attention_head(
+                            feat_t,
+                            prev_feat_t,
+                            step_traces,
+                            patch_grid_hw=patch_grid_hw,
+                        )
+
+                # we overwrite the results so that we can get the updated traces using _get_traces
+                self.traces = step_traces
                 self.counter_frames += 1
 
+                #we inject traces into the current frame prediction
                 if self.traces_after_softmax:
                     # Inject temporal memory into current concept activations and re-normalize so weights
                     # remain a valid probability distribution along the concept dimension (`sum = 1`).
@@ -704,7 +903,7 @@ class Grace(InterpretableCLIP):
                     # trace_source = torch.clamp(updated_logits, min=0.0)
                     trace_source = torch.clamp(updated_logits - self.threshold, min=0.0)
 
-
+                # we update the sliding window buffer if decay uses cosine similarity
                 if self.decay_traces == "cosine_similarity":
                     current_embedding = self._aggregate_granularity(feat_t)  # [B, N, features_size]
 
@@ -757,7 +956,10 @@ class Grace(InterpretableCLIP):
                 # Padded clips keep their last valid trace state untouched.
                 # Very similarly to what we do with the past_embeddings tensor
                 mask_t = valid_mask[:, t].view(batch_size, 1, 1)
-                self.traces = torch.where(mask_t, new_traces, self.traces)
+                self.traces = torch.where(mask_t, new_traces, old_traces)
+
+                if self.cross_attention_head is not None:
+                    prev_feat_t = feat_t if prev_feat_t is None else torch.where(mask_t, feat_t, prev_feat_t)
 
             if on_step is not None:
                 on_step(t, rec_features, rec_weights)
