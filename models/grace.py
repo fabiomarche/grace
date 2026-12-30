@@ -240,75 +240,65 @@ class CrossAttentionHeadParameterFree(nn.Module):
         
 
         # From here it starts the local cross attention head
+        
+        # Why NOT use F.unfold on `traces`?
+        #   If C = 14999 concepts, K = 7 (K^2 = 49), P = 1024, B = 4 (fp32):
+        #     - unfolding `traces` -> [B, P, K^2, C] = 11.21 GiB (x2 with permute copy)
+        #     - full attention     -> [B, P, P]      = 16.00 MiB (718x smaller)
+        #       plus `traces` stays untouched at [B, P, C] = 234.36 MiB.
+        
         grid_h, grid_w = self._resolve_grid(num_patches=num_patches, patch_grid_hw=patch_grid_hw)
         radius = self.window_size // 2
-        w_area = self.window_size * self.window_size
 
-        # [B, P, D] --> [B, D, H, W], where H*W = P
-        k_2d = normalized_K.view(batch_size, grid_h, grid_w, feature_size).permute(0,3,1,2).contiguous()
+        # here the goal is to create a boolean mask to understand the patches inside the window. To do this we first build rows and cols:
+        # rows and cols are two 1D tensor containing the coordinates to every flattened patch index.
+        # Both rows and cols have shape [P] where P = grid_h *grid_w
+        # Before seeing the example, remember that repeat_interleave repeats EACH item consecutively: e.g. [1,2,3].repeat_interleave(2) = [1,1,2,2,3,3]
+        # Whereas .repeat() repeats the whole sequence, e.g: [1,2,3].repeat(2) = [1,2,3,1,2,3]. As u can see the shape is the same.
+        # Suppose now to have an image of 9 patches, hence a 3x3 grid. The syntax will be patch_id (2d coordinates)
+        # | 0 (0,0) | 1 (0,1) | 2 (0,2)
+        # | 3 (1,0) | 4 (0,1) | 5 (0,2)
+        # | 6 (2,0) | 7 (2,1) | 8 (2,2)
+        # As you can see, the pattern is the same. Analyze the 2d coordinates:
+        # - the column index is always 0,..,grid_w-1 no matter the row
+        # - whereas the row index is always 0,0,0 or 1,1,1 no matter the row
+        # And we're doing exactly this by building rows and cols
+        rows = torch.arange(grid_h, device=curr_frame.device).repeat_interleave(grid_w)
+        cols = torch.arange(grid_w, device=curr_frame.device).repeat(grid_h)
 
-        # First of all, .unfold always requires a 4 dimensions tensor: [BATCH SIZE, CHANNELS, HEIGHT, WIDTH] and it applies the sliding kernel on the 
-        # last two dimensions only.
-        # Then as a kernel, it gets the values inside of it and it stacks them vertically.
-        # Example with a kernel 2x2:
-        # [1, 2, 3]
-        # [4, 5, 6]
-        # [7, 8, 9]
-        #
-        # The first patch is given by: [[1,2],[4,5]] --> we stack vertically [1,2,4,5]
-        # Same for the other patches:
-        # second patch: [2,3,5,6]
-        # third patch: [4,5,7,8]
-        # fourth patch: [5,6,8,9]
-
-        # Therefore the output of unfold will always be: [B, C * kH * kW, L], where L is the number of patches found by the kernel. Here is the case of squared kernel,
-        # i.e:
-        #   W + 2padding - k
-        # (------------------- + 1) ^2
-        #         stride
-
-        # In our case we're applying unfold on [B,D,H,W] --> [B, D * kH * kW, L]
-        # Then we reshape it as [B, D, K^2, P]
-        # Finally obtaining [B, P, K^2, D]
-        k_neighbors = (
-            nn.functional.unfold(k_2d, kernel_size=self.window_size, padding=radius)
-            .view(batch_size, feature_size, w_area, num_patches)
-            .permute(0,3,2,1)
-        )
-
-        # [B, P, num_concepts] --> [B, H, W, num_concepts] --> [B, num_concepts, H, W]
-        v_2d = traces.view(batch_size, grid_h, grid_w, num_concepts).permute(0, 3, 1, 2).contiguous()
+        # At this point, we have the 2d coordinates, both 1D tensors have shape [P] and we want a boolean mask of shape [P,P]
+        # We analyze only the rows tensor (the cols tensor is the same).
+        # - rows.unsqueeze(0) --> shape [1,P] <-- has become a row vector
+        # - rows.unsqueeze(1) --> shape [P,1] <-- has become a column vector
+        # When subtracting [P,1] - [1,P] broadcasting kicks in having a result of [P,P]. Thus the entry (i,j) is literally: rows[i] - rows[j]
+        # Let's see an example: suppose rows = [0,0,1,1,2,2]
+        # When broadcasting is enabled (hence both rows.unsqueeze(0) and rows.unsqueeze(1) becomes [P,P]) they'll become:
+        # rows.unsqueeze(0)         rows.unsqueeze(1)
+        # [0,0, 1,1, 2,2]           [0,0, 0,0, 0,0]
+        # [0,0, 1,1, 2,2]           [0,0, 0,0, 0,0]
+        # [0,0, 1,1, 2,2]           [1,1, 1,1, 1,1]
+        # [0,0, 1,1, 2,2]           [1,1, 1,1, 1,1]
+        # [0,0, 1,1, 2,2]           [2,2, 2,2, 2,2]
+        # [0,0, 1,1, 2,2]           [2,2, 2,2, 2,2]
         
-        # [B, P, K^2, num_concepts]
-        v_neighbors = (
-            F.unfold(v_2d, kernel_size=self.window_size, padding=radius)
-            .view(batch_size, num_concepts, w_area, num_patches)
-            .permute(0, 3, 2, 1)
-        )
+        # Doing the subtraction and applying the .abs() on it is equal to compute the distance, which cna be compared with the radius
+        # to understand if the single patch falls inside the window
+        local_mask = (
+            (rows.unsqueeze(1) - rows.unsqueeze(0)).abs() <= radius
+        ) & (
+            (cols.unsqueeze(1) - cols.unsqueeze(0)).abs() <= radius
+        )  # [P, P]
 
-        # normalized_Q.unsqueeze(2): [B, P, D] --> [B, P, 1, D]
-        # [B, P, 1, D] * [B, P, K^2, D] --> [B, P, K^2, D]
-        # sum(dim=-1) --> [B, P, K^2]
-        matching = (normalized_Q.unsqueeze(2) * k_neighbors).sum(dim=-1) / self.temperature
+        # Now we compute the matching matrix Q@K.transposed
+        matching = (normalized_Q @ normalized_K.transpose(-2, -1)) / self.temperature  # [B, P, P]
 
-        # This grid represents the patches coming from the image
-        ones_grid = torch.ones((1,1, grid_h, grid_w), device=curr_frame.device, dtype=torch.float32)
-        
-        # Here we are creating a boolean mask starting from the grid just mentioned.
-        # The goal here is to avoid the patches out of broders being considered in the softmax
-        valid_neighbors = (
-            F.unfold(ones_grid, kernel_size=self.window_size, padding=radius)
-            .view(1, w_area, num_patches)
-            .permute(0, 2, 1)
-            > 0.5
-        ) #[1, P, K^2]
+        # We fill with -inf all the patches that do not fall inside the window.
+        # .unsqueeze(0) reshapes [P, P] -> [1, P, P] so the SAME spatial mask
+        # broadcasts across all B clips in the batch.
+        matching = matching.masked_fill(~local_mask.unsqueeze(0), -float("inf"))
+        attention = F.softmax(matching, dim=-1)  # [B, P, P]
 
-        # Here we put -inf inside everything that is not in the area just mentioned, so they won't influence the softmax
-        matching = matching.masked_fill(~valid_neighbors, -float("inf"))
-        attention = F.softmax(matching, dim=-1)  # [B, P, K^2]
-
-        # [B, P, 1, K^2] @ [B, P, K^2, C] --> [B, P, 1, C] --> [B, P, C]
-        return (attention.unsqueeze(2) @ v_neighbors).squeeze(2)
+        return attention @ traces  # [B, P, C]
 
 class Grace(InterpretableCLIP):
     """Interpretable CLIP-like model with a concepts bottleneck and contrastive-based disentanglement."""
